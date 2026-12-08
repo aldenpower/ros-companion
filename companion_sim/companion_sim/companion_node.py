@@ -3,13 +3,14 @@
 """
 
 import os
+import signal
 import sys
 import threading
 
 import gi
 
 gi.require_version('Gtk', '4.0')
-from gi.repository import Gio, Gtk  # noqa: E402
+from gi.repository import Gio, GLib, Gtk
 
 import rclpy
 from rclpy.node import Node
@@ -21,13 +22,14 @@ LAYER_SHELL_LIB = 'libgtk4-layer-shell.so.0'
 class CompanionNode(Node):
 
     def __init__(self):
-        super().__init__('companion')
+        super().__init__('companion_node')
         self.lock = threading.Lock()
         self.last_command = 'idle'
         self.create_subscription(String, '/user_command', self._on_command, 10)
 
     def _on_command(self, msg: String) -> None:
         self.last_command = msg.data
+        self.get_logger().info(f'Companion Node: {self.last_command}')
 
 
 class CompanionOverlay():
@@ -45,6 +47,11 @@ class CompanionOverlay():
                 '(works on Hyprland, Sway, KDE; not on GNOME).')
             app.quit()
             return
+
+        self.window = win = Gtk.Window(application=app, title='Companion')
+        LayerShell.init_for_window(self.window)
+
+        win.present()
 
 def main(args=None):
     rclpy.init(args=args if args is not None else sys.argv)
@@ -71,6 +78,12 @@ def main(args=None):
                           flags=Gio.ApplicationFlags.NON_UNIQUE)
 
     app.connect('activate', lambda a: view(a, node))
+    def on_sigint():
+        app.quit()
+        return GLib.SOURCE_CONTINUE
+
+    for sig in (signal.SIGINT, signal.SIGTERM):
+        GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, on_sigint)
     try:
         app.run(None)  # None: don't let GTK parse the --ros-args
     finally:
