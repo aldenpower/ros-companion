@@ -1,0 +1,437 @@
+"""Pure-Python state of the companion: no ROS, no GTK.
+
+Keeping the "simulation" separate from ROS and from drawing makes each
+piece easy to read and easy to test on its own.
+
+Conventions (same as turtlesim):
+  * the world is a rectangle of width x height meters (11 x 11 by default)
+  * (0, 0) is the bottom-left corner, x grows right, y grows up
+  * theta is the heading in radians, 0 = facing +x, counter-clockwise positive
+  * (x, y) is the center of the companion
+"""
+
+import math
+import random
+from dataclasses import dataclass, field
+
+WORLD_SIZE = 11.0          # meters, like turtlesim
+BODY_RADIUS = 0.6          # meters
+CMD_TIMEOUT = 1.0          # seconds without cmd_vel -> stop (like turtlesim)
+ATTACK_TIME = 0.35         # seconds of the slowest sword swing
+MIN_ATTACK_TIME = 0.05     # seconds of the fastest sword swing
+ATTACK_FILL = 0.8          # a swing lasts this fraction of the call interval
+COMBO_RESET = 1.0          # seconds without an attack call -> combo over
+EMOTE_TIME = 3.0           # seconds an emote floats after a mood change
+MOODS = ('happy', 'sad', 'sleepy', 'surprised')
+
+# go-to controller
+GOTO_TOLERANCE = 0.05      # meters: close enough counts as arrived
+MAX_TURN_RATE = 6.0        # rad/s
+
+# dash
+DASH_DISTANCE = 4.0        # meters, when the request says 0
+DASH_TIME = 0.22           # seconds the dash itself takes
+DASH_COOLDOWN = 1.0        # seconds from one dash to the next
+GHOST_LIFE = 0.4           # seconds an afterimage stays visible
+GHOST_EVERY = 0.012        # seconds between afterimages (~every frame)
+SPEED_LINES_AFTER = 0.12   # seconds speed lines linger after landing
+IMPACT_TIME = 0.3          # seconds the landing shockwave lasts
+
+# spawn: a beam of light strikes down, then the companion materializes
+BEAM_FALL = 0.3            # seconds for the beam to reach the ground
+MATERIALIZE_TIME = 0.55    # seconds to build the body from the feet up
+SPAWN_TIME = 1.4           # seconds until the whole effect has faded
+
+
+@dataclass
+class Particle:
+    """One bit of dust or spark, in world meters."""
+    kind: str                # 'dust' or 'spark'
+    x: float
+    y: float
+    vx: float
+    vy: float
+    born: float
+    life: float
+    size: float              # in sprite pixels
+
+    def age(self, now: float) -> float:
+        return (now - self.born) / self.life       # 0 = new, 1 = gone
+
+
+@dataclass
+class Companion:
+    width: float = WORLD_SIZE
+    height: float = WORLD_SIZE
+    radius: float = BODY_RADIUS
+
+    x: float = WORLD_SIZE / 2
+    y: float = WORLD_SIZE / 2
+    theta: float = 0.0
+
+    # where reset() puts it; None = center of the world
+    spawn_x: float | None = None
+    spawn_y: float | None = None
+    spawn_theta: float = 0.0
+
+    # current velocity command
+    linear: float = 0.0
+    angular: float = 0.0
+    last_cmd_time: float = -math.inf
+
+    mood: str = 'happy'
+    mood_since: float = -math.inf
+    speech: str = ''
+    speech_until: float = 0.0
+    attack_until: float = 0.0
+    attack_time: float = ATTACK_TIME     # duration of the current swing
+    attack_rate: float = 0.0             # measured service calls per second
+    combo: int = 0                       # attack calls in a row
+    last_attack_call: float = -math.inf
+
+    # dash: where from/to, when, and the leftovers it draws
+    dash_from: tuple = (0.0, 0.0)
+    dash_to: tuple = (0.0, 0.0)
+    dash_start: float = -math.inf
+    dash_active: bool = False
+    cooldown_until: float = -math.inf
+    spawn_start: float = -math.inf   # when the last beam-in started
+    spawn_landed: bool = True
+    trail: list = field(default_factory=list)       # (x, y, time, facing)
+    particles: list = field(default_factory=list)   # Particle
+
+    # animation helpers
+    facing: int = 1                  # +1 = right, -1 = left (sprite mirror)
+    walk_phase: float = 0.0          # meters walked, drives the walk cycle
+    next_blink: float = field(default_factory=lambda: random.uniform(2.0, 5.0))
+    blink_until: float = 0.0
+
+    # ---- inputs -----------------------------------------------------------
+
+    def set_velocity(self, linear: float, angular: float, now: float) -> None:
+        self.linear = linear
+        self.angular = angular
+        self.last_cmd_time = now
+
+    def set_mood(self, mood: str, now: float = 0.0) -> bool:
+        """Return False (and keep the old mood) if the mood is unknown."""
+        mood = mood.strip().lower()
+        if mood not in MOODS:
+            return False
+        self.mood = mood
+        self.mood_since = now
+        return True
+
+    def say(self, text: str, now: float, duration: float = 3.0) -> None:
+        self.speech = text
+        self.speech_until = now + duration
+
+    def attack(self, now: float) -> None:
+        """Start a sword swing; the faster the calls come, the faster it is.
+
+        We measure how often attack() is called (a smoothed frequency, in Hz)
+        and make each swing last ATTACK_FILL of the time between calls, so
+        the sword keeps up with the caller. A new call always starts a new
+        swing, even in the middle of one: that is a combo.
+        """
+        gap = now - self.last_attack_call
+        self.last_attack_call = now
+        if gap > COMBO_RESET:
+            self.combo, self.attack_rate = 1, 0.0
+        else:
+            self.combo += 1
+            rate = 1.0 / max(gap, 1e-3)
+            # Exponential moving average: smooths out jittery call timing.
+            self.attack_rate = rate if self.combo == 2 else (
+                0.5 * self.attack_rate + 0.5 * rate)
+
+        if self.attack_rate > 0:
+            duration = ATTACK_FILL / self.attack_rate
+        else:
+            duration = ATTACK_TIME
+        self.attack_time = min(max(duration, MIN_ATTACK_TIME), ATTACK_TIME)
+        self.attack_until = now + self.attack_time
+
+    def dash(self, distance: float, now: float) -> tuple:
+        """Burst forward along the heading. Returns (ok, distance, message).
+
+        The dash is cut short by walls, refused during the cooldown, and
+        refused when a wall is right in front.
+        """
+        if self.is_materializing(now):
+            return False, 0.0, 'Still materializing!'
+        if now < self.cooldown_until:
+            left = self.cooldown_until - now
+            return False, 0.0, f'Dash is on cooldown ({left:.1f} s left)'
+        if distance <= 0:
+            distance = DASH_DISTANCE
+        ux, uy = math.cos(self.theta), math.sin(self.theta)
+        reach = min(distance, self._room_ahead(ux, uy))
+        if reach < 0.05:
+            return False, 0.0, 'A wall is in the way!'
+
+        self.dash_from = (self.x, self.y)
+        self.dash_to = (self.x + ux * reach, self.y + uy * reach)
+        self.dash_start = now
+        self.dash_active = True
+        self.cooldown_until = now + DASH_COOLDOWN
+        if abs(ux) > 0.2:
+            self.facing = 1 if ux > 0 else -1
+        self.trail.clear()
+        self._puff(self.x, self.y, -ux, -uy, now, count=12)
+        return True, reach, f'Dash! {reach:.2f} m'
+
+    def _room_ahead(self, ux: float, uy: float) -> float:
+        """How far we can go along (ux, uy) before the body hits a wall."""
+        room = math.inf
+        r = self.radius
+        for pos, u, size in ((self.x, ux, self.width), (self.y, uy, self.height)):
+            if u > 1e-9:
+                room = min(room, (size - r - pos) / u)
+            elif u < -1e-9:
+                room = min(room, (r - pos) / u)
+        return max(room, 0.0)
+
+    def _puff(self, x, y, dx, dy, now, count):
+        """Dust kicked up at the feet, mostly in direction (dx, dy)."""
+        k = self.radius / BODY_RADIUS           # effects scale with the body
+        feet = y - self.radius * 0.8
+        for _ in range(count):
+            speed = random.uniform(0.8, 2.5) * k
+            spread = random.uniform(-0.6, 0.6)
+            self.particles.append(Particle(
+                'dust', x + random.uniform(-0.2, 0.2) * k, feet,
+                (dx + spread) * speed, abs(dy) * speed + random.uniform(0.2, 1.0) * k,
+                now, random.uniform(0.45, 0.8), random.uniform(2.0, 3.5)))
+
+    def _impact(self, now):
+        ux, uy = math.cos(self.theta), math.sin(self.theta)
+        k = self.radius / BODY_RADIUS
+        for _ in range(18):
+            # sparks fly forward in a 160 degree fan
+            a = math.atan2(uy, ux) + random.uniform(-1.4, 1.4)
+            speed = random.uniform(4.0, 8.0) * k
+            self.particles.append(Particle(
+                'spark', self.x + ux * self.radius * 0.8, self.y,
+                math.cos(a) * speed, math.sin(a) * speed,
+                now, random.uniform(0.3, 0.5), random.uniform(1.5, 2.5)))
+        self._puff(self.x, self.y, 1.0, 0.0, now, count=6)
+        self._puff(self.x, self.y, -1.0, 0.0, now, count=6)
+
+    def beam_in(self, now: float) -> None:
+        """Start the spawn effect at the current position (after reset())."""
+        self.spawn_start = now
+        self.spawn_landed = False
+        self.set_velocity(0.0, 0.0, now)
+
+    def _beam_landed(self, now):
+        """The beam hits the ground: sparks fly up, motes rise along it."""
+        k = self.radius / BODY_RADIUS
+        feet = self.y - self.radius * 0.85
+        for _ in range(16):
+            a = math.pi / 2 + random.uniform(-1.1, 1.1)       # upward fan
+            speed = random.uniform(3.0, 6.5) * k
+            self.particles.append(Particle(
+                'spark', self.x + random.uniform(-0.15, 0.15) * k, feet,
+                math.cos(a) * speed, math.sin(a) * speed,
+                now, random.uniform(0.3, 0.55), random.uniform(1.2, 2.2)))
+        for _ in range(18):
+            # born a little later each: a stream of light rising for ~0.8 s
+            self.particles.append(Particle(
+                'mote', self.x + random.uniform(-0.45, 0.45) * k,
+                feet + random.uniform(0.0, 1.2) * k,
+                random.uniform(-0.15, 0.15) * k, random.uniform(0.8, 2.0) * k,
+                now + random.uniform(0.0, 0.8), random.uniform(0.5, 0.9),
+                random.uniform(1.0, 1.8)))
+        self._puff(self.x, self.y, 1.0, 0.0, now, count=5)
+        self._puff(self.x, self.y, -1.0, 0.0, now, count=5)
+
+    def resize(self, width: float, height: float) -> None:
+        self.width, self.height = width, height
+        self._clamp()
+
+    def set_spawn(self, x=None, y=None, theta: float = 0.0) -> None:
+        """Where reset() puts the companion; None means the world's center."""
+        self.spawn_x, self.spawn_y, self.spawn_theta = x, y, theta
+
+    def spawn_pose(self) -> tuple:
+        x = self.width / 2 if self.spawn_x is None else self.spawn_x
+        y = self.height / 2 if self.spawn_y is None else self.spawn_y
+        return x, y, self.spawn_theta
+
+    def contains(self, x: float, y: float) -> bool:
+        """True if the whole body fits at (x, y)."""
+        r = self.radius
+        return r <= x <= self.width - r and r <= y <= self.height - r
+
+    def reset(self) -> None:
+        """Back to the spawn pose (clamped inside the world), calm and quiet."""
+        self.x, self.y, self.theta = self.spawn_pose()
+        self._clamp()
+        self.dash_active = False
+        self.trail.clear()
+        self.particles.clear()
+        self.linear = self.angular = 0.0
+        self.mood = 'happy'
+        self.mood_since = -math.inf
+        self.speech = ''
+
+    # ---- go-to controller ----------------------------------------------------
+
+    def steer_to(self, gx: float, gy: float, speed: float, now: float) -> float:
+        """Set a velocity command that drives toward (gx, gy).
+
+        A simple "turn toward it, then walk" controller, the same idea as the
+        turtlesim go-to-goal tutorial:
+          * angular speed is proportional to the heading error
+          * forward speed is capped by `speed`, slows down near the goal and
+            drops to zero while facing away (so it turns on the spot first)
+        Returns the distance still to go; stops once within GOTO_TOLERANCE.
+        """
+        dx, dy = gx - self.x, gy - self.y
+        dist = math.hypot(dx, dy)
+        if dist < GOTO_TOLERANCE:
+            self.set_velocity(0.0, 0.0, now)
+            return dist
+        error = math.atan2(dy, dx) - self.theta
+        error = math.atan2(math.sin(error), math.cos(error))   # wrap to +-pi
+        angular = max(-MAX_TURN_RATE, min(MAX_TURN_RATE, 8.0 * error))
+        linear = min(speed, 3.0 * dist) * max(0.0, math.cos(error)) ** 4
+        self.set_velocity(linear, angular, now)
+        return dist
+
+    # ---- simulation -------------------------------------------------------
+
+    def step(self, dt: float, now: float) -> bool:
+        """Advance the simulation by dt seconds.
+
+        Returns True if the companion bumped into a wall during this step.
+        """
+        if now - self.last_cmd_time > CMD_TIMEOUT:
+            self.linear = self.angular = 0.0
+
+        bumped = False
+        dx = dy = 0.0
+        if not self.spawn_landed and now >= self.spawn_start + BEAM_FALL:
+            self.spawn_landed = True
+            self._beam_landed(now)
+        if self.is_materializing(now):
+            pass                                  # frozen until fully formed
+        elif self.dash_active:
+            self._step_dash(now)
+        else:
+            # Unicycle model: rotate, then move forward along the heading.
+            self.theta += self.angular * dt
+            self.theta = math.atan2(math.sin(self.theta), math.cos(self.theta))
+            dx = self.linear * math.cos(self.theta) * dt
+            dy = self.linear * math.sin(self.theta) * dt
+            self.x += dx
+            self.y += dy
+            bumped = self._clamp()
+        self._step_effects(dt, now)
+
+        # Look where we're going. Keep the old side when standing still or
+        # moving (nearly) straight up/down.
+        if self.is_moving():
+            heading_x = math.cos(self.theta) * (-1 if self.linear < 0 else 1)
+            if abs(heading_x) > 0.2:
+                self.facing = 1 if heading_x > 0 else -1
+        self.walk_phase += math.hypot(dx, dy)
+
+        if now >= self.next_blink:
+            self.blink_until = now + 0.15
+            self.next_blink = now + random.uniform(2.0, 5.0)
+        if self.speech and now >= self.speech_until:
+            self.speech = ''
+        return bumped
+
+    def _step_dash(self, now):
+        p = min((now - self.dash_start) / DASH_TIME, 1.0)
+        e = 1.0 - (1.0 - p) ** 3                  # ease-out: fast, then settle
+        (x0, y0), (x1, y1) = self.dash_from, self.dash_to
+        self.x, self.y = x0 + (x1 - x0) * e, y0 + (y1 - y0) * e
+        if not self.trail or now - self.trail[-1][2] >= GHOST_EVERY:
+            self.trail.append((self.x, self.y, now, self.facing))
+        if p >= 1.0:
+            self.x, self.y = x1, y1
+            self.dash_active = False              # landed
+            self._impact(now)
+
+    def _step_effects(self, dt, now):
+        self.trail = [t for t in self.trail if now - t[2] < GHOST_LIFE]
+        alive = []
+        for pt in self.particles:
+            age = pt.age(now)
+            if age >= 1.0:
+                continue
+            if age < 0.0:                         # not born yet
+                alive.append(pt)
+                continue
+            if pt.kind == 'mote':                 # drift up, gently swaying
+                pt.x += math.sin((now - pt.born) * 9 + pt.size * 5) * 0.4 * dt
+                pt.y += pt.vy * dt
+                alive.append(pt)
+                continue
+            drag = 0.88 if pt.kind == 'spark' else 0.93
+            pt.vx *= drag
+            pt.vy = pt.vy * drag - (9.0 if pt.kind == 'spark' else 0.0) * dt
+            pt.x += pt.vx * dt
+            pt.y += pt.vy * dt
+            alive.append(pt)
+        self.particles = alive
+
+    def _clamp(self) -> bool:
+        """Keep the whole body inside the world; True if we had to move it."""
+        cx = min(max(self.x, self.radius), self.width - self.radius)
+        cy = min(max(self.y, self.radius), self.height - self.radius)
+        bumped = (cx, cy) != (self.x, self.y)
+        self.x, self.y = cx, cy
+        return bumped
+
+    # ---- queries used by the drawing code --------------------------------
+
+    def is_blinking(self, now: float) -> bool:
+        return now < self.blink_until
+
+    def is_attacking(self, now: float) -> bool:
+        return now < self.attack_until
+
+    def attack_progress(self, now: float) -> float:
+        """0.0 at the start of the current swing, 1.0 at its end."""
+        left = (self.attack_until - now) / self.attack_time
+        return min(max(1.0 - left, 0.0), 1.0)
+
+    def is_materializing(self, now: float) -> bool:
+        return now < self.spawn_start + BEAM_FALL + MATERIALIZE_TIME
+
+    def materialized(self, now: float) -> float:
+        """0.0 = not there yet, 1.0 = fully formed."""
+        t = (now - self.spawn_start - BEAM_FALL) / MATERIALIZE_TIME
+        return min(max(t, 0.0), 1.0)
+
+    def is_spawning(self, now: float) -> bool:
+        return now - self.spawn_start < SPAWN_TIME
+
+    def is_dashing(self, now: float) -> bool:
+        return self.dash_start <= now < self.dash_start + DASH_TIME
+
+    def dash_direction(self) -> tuple:
+        (x0, y0), (x1, y1) = self.dash_from, self.dash_to
+        d = math.hypot(x1 - x0, y1 - y0) or 1.0
+        return (x1 - x0) / d, (y1 - y0) / d
+
+    def effect_points(self, now: float) -> list:
+        """World points that still have something drawn on them."""
+        pts = [(t[0], t[1]) for t in self.trail]
+        pts += [(p.x, p.y) for p in self.particles]
+        if now - self.dash_start < DASH_TIME + SPEED_LINES_AFTER:
+            pts.append(self.dash_from)
+        if self.is_spawning(now):                 # the beam: up to the top
+            pts.append((self.x, self.height))
+        return pts
+
+    def is_moving(self) -> bool:
+        return abs(self.linear) > 1e-3 or abs(self.angular) > 1e-3
+
+    def show_emote(self, now: float) -> bool:
+        return self.mood == 'sleepy' or now - self.mood_since < EMOTE_TIME
