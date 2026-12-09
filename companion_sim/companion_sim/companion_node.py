@@ -2,6 +2,7 @@
 
 """
 
+import math
 import os
 import signal
 import sys
@@ -14,18 +15,22 @@ gi.require_version('Gtk', '4.0')
 from gi.repository import Gio, GLib, Gtk
 
 from companion_interfaces.srv import Dash
+from companion_interfaces.action import GoTo
+from rclpy.action import ActionServer, CancelResponse, GoalResponse
 
 import rclpy
 from geometry_msgs.msg import Pose2D, Twist
 from rclpy.node import Node
 from rclpy.executors import MultiThreadedExecutor
+from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
 from std_msgs.msg import String
+from rcl_interfaces.msg import SetParametersResult  # noqa: E402
 
 from . import sprites
 from .drawing import (bubble_width, draw_companion, draw_effects, hex_to_rgb)
-from .model import Companion
+from .model import GOTO_TOLERANCE, MOODS, Companion
 
-from std_srvs.srv import Trigger
+from std_srvs.srv import Trigger, Empty
 
 FRAME_MS = 16
 GOTO_HZ = 30.0
@@ -35,22 +40,39 @@ LAYER_SHELL_LIB = 'libgtk4-layer-shell.so.0'
 class CompanionNode(Node):
 
     def __init__(self):
-        super().__init__('companion_overlay')
+        super().__init__('companion')
         self.lock = threading.Lock()
         self.model = Companion()
         self._goto = None              # goal handle currently in control
+        self._goto_stop_reason = ''
 
         self.declare_parameter('body_color', '#7ec8e3')
-
-        self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
-
-        self.create_service(Trigger, '/companion/attack', self._on_attack)
-        self.create_service(Dash, '/companion/dash', self._on_dash)
-
-        self.pose_pub = self.create_publisher(Pose2D, '/companion/pose', 10)
+        self.declare_parameter('spawn_x', -1.0)
+        self.declare_parameter('spawn_y', -1.0)
+        self.declare_parameter('spawn_theta', 0.0)
         self.declare_parameter('pixel_size', 4)
         self.declare_parameter('pixels_per_meter', 50.0)
         self.body_rgb = hex_to_rgb(self.get_parameter('body_color').value)
+        self._apply_spawn(self.get_parameter('spawn_x').value,
+                          self.get_parameter('spawn_y').value,
+                          self.get_parameter('spawn_theta').value)
+
+        self.model.reset()
+        self.add_on_set_parameters_callback(self._on_params)
+
+        self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
+
+        self.pose_pub = self.create_publisher(Pose2D, '/companion/pose', 10)
+        self.create_service(Empty, '/companion/reset', self._on_reset)
+        self.create_service(Trigger, '/companion/attack', self._on_attack)
+        self.create_service(Dash, '/companion/dash', self._on_dash)
+
+        self.goto_server = ActionServer(
+            self, GoTo, '/companion/goto',
+            execute_callback=self._execute_goto,
+            goal_callback=self._on_goto_goal,
+            cancel_callback=lambda _goal: CancelResponse.ACCEPT,
+            callback_group=ReentrantCallbackGroup())
 
     def log_spawn(self, extra=''):
         m = self.model
@@ -82,6 +104,109 @@ class CompanionNode(Node):
         if not ok:
             self.get_logger().info(f'Dash refused: {message}')
         return response
+    def _apply_spawn(self, x, y, theta):
+        """Negative x or y means 'center of the world' (its size may not be
+        known yet: in overlay mode it comes from the monitor)."""
+        self.model.set_spawn(x if x >= 0 else None, y if y >= 0 else None, theta)
+    def _on_goto_goal(self, goal):
+        """Accept or reject a goal *before* it starts running."""
+        with self.lock:
+            m = self.model
+            inside = m.contains(goal.x, goal.y)
+            r, w, h = m.radius, m.width, m.height
+        if not inside:
+            self.get_logger().warn(
+                f'Rejected go-to ({goal.x:.2f}, {goal.y:.2f}): outside the world '
+                f'(x in [{r:.2f}, {w - r:.2f}], y in [{r:.2f}, {h - r:.2f}])')
+            return GoalResponse.REJECT
+        if goal.speed < 0:
+            self.get_logger().warn('Rejected go-to: speed must be >= 0')
+            return GoalResponse.REJECT
+        return GoalResponse.ACCEPT
+    def _stop_goto(self, reason):
+        """Take control away from the running goal (call with the lock held)."""
+        self._goto = None
+        self._goto_stop_reason = reason
+
+    def stop_all_goals(self):
+        with self.lock:
+            self._stop_goto('shutting down')
+    def _on_reset(self, request, response):
+        with self.lock:
+            if self._goto is not None:
+                self._stop_goto('reset')
+            self.model.reset()
+            self.model.beam_in(time.monotonic())      # arrive in a beam of light
+            x, y = self.model.x, self.model.y
+        self.get_logger().info(f'Reset to the spawn point x={x:.2f} y={y:.2f}')
+        return response
+    def _execute_goto(self, goal_handle):
+        """Runs for as long as the walk takes: a small control loop."""
+        goal = goal_handle.request
+        speed = goal.speed if goal.speed > 0 else GOTO_DEFAULT_SPEED
+        with self.lock:
+            if self._goto is not None:
+                self._stop_goto('replaced by a new goal')
+            self._goto = goal_handle
+            m = self.model
+            last = (m.x, m.y)
+        self.get_logger().info(
+            f'Going to ({goal.x:.2f}, {goal.y:.2f}) at {speed:g} m/s')
+
+        start, traveled = time.monotonic(), 0.0
+        feedback = GoTo.Feedback()
+        while True:
+            with self.lock:
+                if self._goto is not goal_handle:
+                    outcome, reason = 'aborted', self._goto_stop_reason
+                elif goal_handle.is_cancel_requested:
+                    outcome, reason = 'canceled', 'cancel requested'
+                    self._goto = None
+                    m.set_velocity(0.0, 0.0, time.monotonic())
+                else:
+                    outcome = None
+                    dist = m.steer_to(goal.x, goal.y, speed, time.monotonic())
+                    traveled += math.hypot(m.x - last[0], m.y - last[1])
+                    last = (m.x, m.y)
+                    if dist < GOTO_TOLERANCE:
+                        outcome, reason = 'succeeded', 'arrived'
+                        self._goto = None
+                x, y = m.x, m.y
+            if outcome:
+                break
+            feedback.distance_remaining = dist
+            goal_handle.publish_feedback(feedback)
+            time.sleep(1.0 / GOTO_HZ)
+
+        result = GoTo.Result(x=x, y=y, distance_traveled=traveled,
+                             elapsed_time=time.monotonic() - start)
+        {'succeeded': goal_handle.succeed,
+         'canceled': goal_handle.canceled,
+         'aborted': goal_handle.abort}[outcome]()
+        self.get_logger().info(
+            f'Go-to {outcome} ({reason}) at ({x:.2f}, {y:.2f}) after '
+            f'{traveled:.2f} m in {result.elapsed_time:.1f} s')
+        return result
+
+    def _on_params(self, params):
+        new = {p.name: p.value for p in params}
+        if 'body_color' in new:
+            try:
+                self.body_rgb = hex_to_rgb(new['body_color'])
+            except (ValueError, AttributeError) as e:
+                return SetParametersResult(successful=False, reason=str(e))
+        for name in ('pixel_size', 'pixels_per_meter'):
+            if name in new:
+                return SetParametersResult(
+                    successful=False, reason=f'{name} is read at startup only')
+        if {'spawn_x', 'spawn_y', 'spawn_theta'} & new.keys():
+            get = self.get_parameter
+            with self.lock:
+                self._apply_spawn(new.get('spawn_x', get('spawn_x').value),
+                                  new.get('spawn_y', get('spawn_y').value),
+                                  new.get('spawn_theta', get('spawn_theta').value))
+            self.get_logger().info('Spawn point changed; call /companion/reset to go there')
+        return SetParametersResult(successful=True)
     def update(self, dt: float, now: float):
         if self.model.step(dt, now):
             self.get_logger().warn('Ouch! Hit the wall', throttle_duration_sec=1.0)

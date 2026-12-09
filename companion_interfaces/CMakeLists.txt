@@ -6,6 +6,7 @@ find_package(rosidl_default_generators REQUIRED)
 
 # Generates Python (and C/C++) code for our custom interfaces.
 rosidl_generate_interfaces(${PROJECT_NAME}
+  "action/GoTo.action"
   "srv/Dash.srv"
 )
 

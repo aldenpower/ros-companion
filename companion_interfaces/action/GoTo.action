@@ -1,0 +1,16 @@
+# Walk to a point in the world. Same frame as /companion/pose:
+# meters, (0, 0) is the bottom-left corner, y grows up.
+
+# Goal
+float64 x
+float64 y
+float64 speed        # m/s; 0 = use the default
+---
+# Result
+float64 x            # where it actually stopped
+float64 y
+float64 distance_traveled
+float64 elapsed_time # seconds
+---
+# Feedback
+float64 distance_remaining
