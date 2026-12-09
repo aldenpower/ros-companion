@@ -34,9 +34,11 @@ class CompanionNode(Node):
         super().__init__('companion_node')
         self.lock = threading.Lock()
         self.model = Companion()
+        self._goto = None              # goal handle currently in control
 
         self.declare_parameter('body_color', '#7ec8e3')
 
+        self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
         self.pose_pub = self.create_publisher(Pose2D, '/companion/pose', 10)
         self.declare_parameter('pixel_size', 4)
         self.declare_parameter('pixels_per_meter', 50.0)
@@ -47,6 +49,11 @@ class CompanionNode(Node):
         self.get_logger().info(
             f'Companion spawned at x={m.x:.2f} y={m.y:.2f} '
             f'theta={m.theta:.2f} in a {m.width:.1f} x {m.height:.1f} m world{extra}')
+    def _on_cmd_vel(self, msg: Twist):
+        with self.lock:
+            if self._goto is not None:
+                self._stop_goto('cmd_vel took over')
+            self.model.set_velocity(msg.linear.x, msg.angular.z, time.monotonic())
 
     def update(self, dt: float, now: float):
         if self.model.step(dt, now):
