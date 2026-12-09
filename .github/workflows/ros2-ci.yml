@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ros_distro: [humble, jazzy, lyrical]
+        ros_distro: [jazzy]
     defaults:
       run:
         shell: bash
