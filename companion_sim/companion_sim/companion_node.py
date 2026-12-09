@@ -13,6 +13,8 @@ import gi
 gi.require_version('Gtk', '4.0')
 from gi.repository import Gio, GLib, Gtk
 
+from companion_interfaces.srv import Dash
+
 import rclpy
 from geometry_msgs.msg import Pose2D, Twist
 from rclpy.node import Node
@@ -23,6 +25,8 @@ from . import sprites
 from .drawing import (bubble_width, draw_companion, draw_effects, hex_to_rgb)
 from .model import Companion
 
+from std_srvs.srv import Trigger
+
 FRAME_MS = 16
 GOTO_HZ = 30.0
 GOTO_DEFAULT_SPEED = 3.0
@@ -31,7 +35,7 @@ LAYER_SHELL_LIB = 'libgtk4-layer-shell.so.0'
 class CompanionNode(Node):
 
     def __init__(self):
-        super().__init__('companion_node')
+        super().__init__('companion_overlay')
         self.lock = threading.Lock()
         self.model = Companion()
         self._goto = None              # goal handle currently in control
@@ -39,6 +43,10 @@ class CompanionNode(Node):
         self.declare_parameter('body_color', '#7ec8e3')
 
         self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
+
+        self.create_service(Trigger, '/companion/attack', self._on_attack)
+        self.create_service(Dash, '/companion/dash', self._on_dash)
+
         self.pose_pub = self.create_publisher(Pose2D, '/companion/pose', 10)
         self.declare_parameter('pixel_size', 4)
         self.declare_parameter('pixels_per_meter', 50.0)
@@ -55,6 +63,25 @@ class CompanionNode(Node):
                 self._stop_goto('cmd_vel took over')
             self.model.set_velocity(msg.linear.x, msg.angular.z, time.monotonic())
 
+    def _on_attack(self, request, response):
+        with self.lock:
+            m = self.model
+            m.attack(time.monotonic())
+            combo, rate, swing = m.combo, m.attack_rate, m.attack_time
+        response.success = True
+        if combo == 1:
+            response.message = f'Hyah! (swing {swing * 1000:.0f} ms)'
+        else:
+            response.message = (f'Hyah! combo x{combo} at {rate:.1f} calls/s '
+                                f'-> swing {swing * 1000:.0f} ms')
+        return response
+    def _on_dash(self, request, response):
+        with self.lock:
+            ok, distance, message = self.model.dash(request.distance, time.monotonic())
+        response.success, response.distance, response.message = ok, distance, message
+        if not ok:
+            self.get_logger().info(f'Dash refused: {message}')
+        return response
     def update(self, dt: float, now: float):
         if self.model.step(dt, now):
             self.get_logger().warn('Ouch! Hit the wall', throttle_duration_sec=1.0)
