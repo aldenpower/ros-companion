@@ -11,16 +11,18 @@ import cairo
 
 from . import sprites
 from .model import (BEAM_FALL, DASH_TIME, GHOST_LIFE, IMPACT_TIME,
-                    SPAWN_TIME, SPEED_LINES_AFTER, Companion)
+                    SPAWN_TIME, SPEED_LINES_AFTER, SWOOSH_LIFE, SWOOSH_SPEED,
+                    Companion)
 
 BEAM_GOLD = (1.0, 0.86, 0.45)
 
-FURY_RATE = 8.0
+FURY_SPEED = 50.0   # sword rad/s at which the swoosh is fully orange
+LUNGE_FROM = 1.0    # rad: a sword this far forward makes the body lean in
 
 BACKGROUND = (0.13, 0.15, 0.20)
 OUTSIDE = (0.07, 0.08, 0.10)
 GRID = (1, 1, 1, 0.05)
-ANCHOR_X = 7.5
+ANCHOR_X = 7.5      # sprite column under the character's center (facing right)
 
 
 def hex_to_rgb(color: str) -> tuple:
@@ -36,18 +38,22 @@ def sprite_size(px: int) -> tuple:
     return sprites.WIDTH * px, sprites.FRAME_HEIGHT * px
 
 
+# ---- window mode: an 11 x 11 m world with a grid ---------------------------
+
 def draw_scene(cr, width: int, height: int, comp: Companion, now: float,
                body_rgb=(0.49, 0.78, 0.89)) -> None:
     scale = min(width / comp.width, height / comp.height)   # pixels per meter
     side_w, side_h = comp.width * scale, comp.height * scale
     ox, oy = (width - side_w) / 2, (height - side_h) / 2   # center the world
 
+    # Outside the world is darker, so the walls are obvious.
     cr.set_source_rgb(*OUTSIDE)
     cr.paint()
     cr.rectangle(ox, oy, side_w, side_h)
     cr.set_source_rgb(*BACKGROUND)
     cr.fill()
 
+    # A 1 m grid so students can "see" coordinates.
     cr.set_source_rgba(*GRID)
     cr.set_line_width(1)
     for i in range(int(comp.width) + 1):
@@ -58,7 +64,9 @@ def draw_scene(cr, width: int, height: int, comp: Companion, now: float,
         cr.line_to(ox + side_w, oy + i * scale)
     cr.stroke()
 
+    # Pick a pixel size so the sprite is about as tall as the body diameter.
     px = max(1, round(2 * comp.radius * scale / sprites.FRAME_HEIGHT))
+    # World (meters, y up) -> screen (pixels, y down).
     def to_screen(x, y):
         return ox + x * scale, oy + (comp.height - y) * scale
 
@@ -66,6 +74,8 @@ def draw_scene(cr, width: int, height: int, comp: Companion, now: float,
     draw_companion(cr, *to_screen(comp.x, comp.y), px, comp, now, body_rgb)
     draw_effects(cr, to_screen, scale, px, comp, now, body_rgb, 'front')
 
+
+# ---- the companion itself (used by both window and overlay modes) ----------
 
 def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
                    body_rgb=(0.49, 0.78, 0.89)) -> None:
@@ -84,19 +94,24 @@ def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
     if comp.is_blinking(now) or comp.mood == 'sleepy':
         palette['E'] = palette['S']           # closed eyes: hide upper pixel
 
-    if attacking or comp.is_dashing(now):
-        frame = sprites.ATTACK                # sword forward: a charge
+    angle = comp.sword.position
+    if angle > LUNGE_FROM:
+        body = 'lunge'                        # sword out in front: lean in
     elif comp.is_moving():
+        # Alternate feet every half body-radius walked (or on a timer when
+        # only turning on the spot).
         steps = comp.walk_phase / (comp.radius * 0.5)
         if abs(comp.linear) < 1e-3:
             steps = now * 6
-        frame = sprites.WALK if int(steps) % 2 else sprites.IDLE
+        body = 'walk' if int(steps) % 2 else 'idle'
     else:
-        frame = sprites.IDLE
+        body = 'idle'
+    frame = sprites.pose(body, angle)
 
     cr.save()
     cr.set_antialias(cairo.ANTIALIAS_NONE)
 
+    # Shadow under the feet.
     cr.save()
     cr.translate(cx, top + h - px // 2)
     cr.scale(formed, 0.25 * formed)
@@ -110,13 +125,11 @@ def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
         cr.restore()
         return
 
+    # Sprite, mirrored with a negative x scale when facing left.
     cr.save()
     _sprite_transform(cr, cx, top, px, comp.facing)
     _draw_grid(cr, frame, 0, 0, px, palette)
-    if attacking:
-        fury = min(comp.attack_rate / FURY_RATE, 1.0)
-        _draw_swoosh(cr, px, comp.attack_progress(now), fury,
-                     upward=comp.combo % 2 == 0)
+    _draw_swoosh(cr, px, getattr(sprites, body.upper()).pivot, comp.sword, now)
     cr.restore()
 
     if attacking and comp.combo >= 2:
@@ -132,6 +145,7 @@ def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
     cr.restore()
 
     if comp.speech:
+        # Bubbles go to the right, unless that runs off the drawing area.
         x = cx + 3 * px
         if x + bubble_width(comp.speech, px) > cr.clip_extents()[2]:
             x = cx - 3 * px - bubble_width(comp.speech, px) + 3 * px
@@ -149,12 +163,14 @@ def _draw_materializing(cr, cx, top, px, frame, palette, facing, formed):
     cr.save()
     _sprite_transform(cr, cx, top, px, facing)
     _draw_grid(cr, frame, 0, 0, px, palette)
+    # Cool down from white to the real colors as more of the body appears.
     cr.push_group()
     _draw_grid(cr, frame, 0, 0, px, {k: (1, 1, 1) for k in palette})
     cr.pop_group_to_source()
     cr.paint_with_alpha(0.9 * (1 - formed) ** 0.6)
     cr.restore()
     cr.restore()
+    # The bright scan line, a little wider than the row it is building.
     row = frame[rows - shown] if shown <= rows else ''
     cols = [c for c, ch in enumerate(row) if ch != '.']
     if cols:
@@ -173,6 +189,8 @@ def _sprite_transform(cr, cx, top, px, facing):
     cr.scale(facing, 1)
     cr.translate(-ANCHOR_X * px, 0)
 
+
+# ---- dash effects -------------------------------------------------------------
 
 def draw_effects(cr, to_screen, ppm, px, comp: Companion, now: float,
                  body_rgb=(0.49, 0.78, 0.89), layer='back') -> None:
@@ -193,6 +211,8 @@ def draw_effects(cr, to_screen, ppm, px, comp: Companion, now: float,
         _draw_particles(cr, to_screen, px, comp, now, 'mote')
     cr.restore()
 
+
+# ---- spawn effects ----------------------------------------------------------------
 
 def _draw_beam(cr, to_screen, ppm, px, comp, now):
     """A column of light from the top of the world down to the feet."""
@@ -218,6 +238,7 @@ def _draw_beam(cr, to_screen, ppm, px, comp, now):
     cr.save()
     cr.set_antialias(cairo.ANTIALIAS_NONE)
     cr.set_operator(cairo.OPERATOR_ADD)      # light adds up, like real glow
+    # Stacked, pixel-snapped bands: wide faint glow -> bright white core.
     for scale, color, alpha in ((1.6, BEAM_GOLD, 0.22), (0.8, BEAM_GOLD, 0.45),
                                 (0.3, (1, 1, 1), 0.95)):
         w = max(px, round(width * scale / px) * px)
@@ -297,7 +318,7 @@ def _draw_ghosts(cr, to_screen, px, comp, now, body_rgb):
     silhouette.update(B=fill, b=fill, K=rim)
     h = sprites.FRAME_HEIGHT * px
     cr.set_antialias(cairo.ANTIALIAS_NONE)
-    for x, y, t, facing in comp.trail:
+    for x, y, t, facing, angle in comp.trail:
         alpha = 0.6 * max(0.0, 1 - (now - t) / GHOST_LIFE) ** 1.5
         if alpha <= 0:
             continue
@@ -305,7 +326,7 @@ def _draw_ghosts(cr, to_screen, px, comp, now, body_rgb):
         cr.save()
         cr.push_group()
         _sprite_transform(cr, sx, sy - h // 2, px, facing)
-        _draw_grid(cr, sprites.ATTACK, 0, 0, px, silhouette)
+        _draw_grid(cr, sprites.pose('lunge', angle), 0, 0, px, silhouette)
         cr.pop_group_to_source()
         cr.paint_with_alpha(alpha)
         cr.restore()
@@ -375,23 +396,33 @@ def _draw_grid(cr, grid, left, top, px, palette, outline=False):
             cr.fill()
 
 
-def _draw_swoosh(cr, px, progress, fury, upward=False):
-    """A fading arc in front of the sword (sprite coordinates, facing right).
+def _draw_swoosh(cr, px, pivot, sword, now):
+    """The arc the blade swept in the last moments (sprite coordinates).
 
-    fury 0..1 blends the arc from white to orange and makes it thicker;
-    upward=True mirrors the swing so combos alternate down-cut / up-cut.
+    It comes from the joint's own recent motion, not from a canned
+    animation: whatever moves the sword fast enough (the attack service,
+    or later a controller) leaves a swoosh. Faster is thicker and more
+    orange; older parts fade.
     """
     cr.save()
     cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
-    if upward:   # mirror vertically around the sword arm (row 11)
-        cr.translate(0, 22 * px)
-        cr.scale(1, -1)
-    r, g, b = 1.0, 1.0 - 0.45 * fury, 1.0 - 0.8 * fury
-    cr.set_source_rgba(r, g, b, 0.85 * (1 - progress))
-    cr.set_line_width((1.5 + fury) * px)
-    start = math.radians(-80 + 90 * progress)
-    cr.arc(13 * px, 11 * px, 8 * px, start, start + math.radians(80))
-    cr.stroke()
+    cr.set_line_cap(cairo.LINE_CAP_ROUND)
+    ox, oy = pivot[0] * px, pivot[1] * px
+    for (_, q0, _), (t1, q1, v1) in zip(sword.history, sword.history[1:]):
+        speed = abs(v1)
+        if speed < SWOOSH_SPEED or q0 == q1:
+            continue
+        fade = 1 - (now - t1) / SWOOSH_LIFE
+        if fade <= 0:
+            continue
+        fury = min(speed / FURY_SPEED, 1.0)
+        cr.set_source_rgba(1.0, 1.0 - 0.45 * fury, 1.0 - 0.8 * fury, 0.85 * fade)
+        cr.set_line_width((1.5 + 1.5 * fury) * px)
+        # joint angle 0 points up: that is -90 degrees for cairo (y down)
+        a0, a1 = sorted((q0 - math.pi / 2, q1 - math.pi / 2))
+        cr.new_sub_path()
+        cr.arc(ox, oy, 8 * px, a0, a1)
+        cr.stroke()
     cr.restore()
 
 
@@ -444,11 +475,11 @@ def _draw_bubble(cr, x, y, text, px):
     x, y = round(x), round(y - h - 2 * px)
 
     ink = sprites.PALETTE['K']
-
+    # Border, then fill one pixel inside: a chunky pixel-art outline.
     cr.set_source_rgb(*ink)
     cr.rectangle(x + px, y, w - 2 * px, h)
     cr.rectangle(x, y + px, w, h - 2 * px)
-    cr.rectangle(x + px, y + h, 2 * px, 2 * px)
+    cr.rectangle(x + px, y + h, 2 * px, 2 * px)                # tail
     cr.fill()
     cr.set_source_rgb(1, 1, 1)
     cr.rectangle(x + px, y + px, w - 2 * px, h - 2 * px)

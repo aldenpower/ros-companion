@@ -23,6 +23,7 @@ from std_msgs.msg import String  # noqa: E402
 from std_srvs.srv import Empty, Trigger  # noqa: E402
 
 from . import sprites  # noqa: E402
+from .device import DEFAULT_PATH, DevicePort  # noqa: E402
 from .drawing import (bubble_width, draw_companion, draw_effects,  # noqa: E402
                       draw_scene, hex_to_rgb)
 from .model import GOTO_TOLERANCE, MOODS, Companion  # noqa: E402
@@ -48,12 +49,20 @@ class CompanionNode(Node):
         self.declare_parameter('spawn_theta', 0.0)
         self.declare_parameter('pixel_size', 4)
         self.declare_parameter('pixels_per_meter', 50.0)
+        self.declare_parameter('device_path', DEFAULT_PATH)
         self.body_rgb = hex_to_rgb(self.get_parameter('body_color').value)
         self._apply_spawn(self.get_parameter('spawn_x').value,
                           self.get_parameter('spawn_y').value,
                           self.get_parameter('spawn_theta').value)
         self.model.reset()
         self.add_on_set_parameters_callback(self._on_params)
+
+        self.device = None
+        path = self.get_parameter('device_path').value
+        if path:
+            self.device = DevicePort(self.model, self.lock, time.monotonic, path)
+            self.get_logger().info(
+                f'Sword device port on {path} (-> {self.device.slave_name})')
 
         self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
         self.create_subscription(String, '/companion/mood', self._on_mood, 10)
@@ -109,10 +118,12 @@ class CompanionNode(Node):
     def _on_attack(self, request, response):
         with self.lock:
             m = self.model
-            m.attack(time.monotonic())
+            ok = m.attack(time.monotonic())
             combo, rate, swing = m.combo, m.attack_rate, m.attack_time
-        response.success = True
-        if combo == 1:
+        response.success = ok
+        if not ok:
+            response.message = 'The sword is driven through the device port right now'
+        elif combo == 1:
             response.message = f'Hyah! (swing {swing * 1000:.0f} ms)'
         else:
             response.message = (f'Hyah! combo x{combo} at {rate:.1f} calls/s '
@@ -139,7 +150,7 @@ class CompanionNode(Node):
                 self.body_rgb = hex_to_rgb(new['body_color'])
             except (ValueError, AttributeError) as e:
                 return SetParametersResult(successful=False, reason=str(e))
-        for name in ('pixel_size', 'pixels_per_meter'):
+        for name in ('pixel_size', 'pixels_per_meter', 'device_path'):
             if name in new:
                 return SetParametersResult(
                     successful=False, reason=f'{name} is read at startup only')
@@ -398,6 +409,8 @@ def main(args=None, mode='window'):
     finally:
         node.stop_all_goals()          # let running go-to loops finish first
         executor.shutdown(timeout_sec=2.0)
+        if node.device:
+            node.device.close()
         node.destroy_node()
         rclpy.try_shutdown()
         ros_thread.join(timeout=2.0)

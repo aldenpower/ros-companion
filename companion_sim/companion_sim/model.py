@@ -1,15 +1,3 @@
-"""Pure-Python state of the companion: no ROS, no GTK.
-
-Keeping the "simulation" separate from ROS and from drawing makes each
-piece easy to read and easy to test on its own.
-
-Conventions (same as turtlesim):
-  * the world is a rectangle of width x height meters (11 x 11 by default)
-  * (0, 0) is the bottom-left corner, x grows right, y grows up
-  * theta is the heading in radians, 0 = facing +x, counter-clockwise positive
-  * (x, y) is the center of the companion
-"""
-
 import math
 import random
 from dataclasses import dataclass, field
@@ -42,6 +30,21 @@ BEAM_FALL = 0.3            # seconds for the beam to reach the ground
 MATERIALIZE_TIME = 0.55    # seconds to build the body from the feet up
 SPAWN_TIME = 1.4           # seconds until the whole effect has faded
 
+# sword joint: 0 = pointing up (guard), positive = swung forward and down
+SWORD_LOWER, SWORD_UPPER = -1.0, 1.9   # rad, joint limits
+SWORD_MAX_VELOCITY = 60.0  # rad/s
+SWORD_MAX_ACCELERATION = 1500.0   # rad/s^2
+SWORD_REST = 0.0           # rad: guard, where it goes when nothing drives it
+SWORD_WINDUP = -0.8        # rad: raised back, before a down-cut
+SWORD_STRIKE = 1.8         # rad: down in front, the end of a down-cut
+SWORD_CHARGE = 1.57        # rad: pointing forward, while dashing
+SWORD_RELAX_SPEED = 5.0    # rad/s: back to guard calmly, no swoosh
+SWOOSH_SPEED = 12.0        # rad/s: a sword faster than this leaves a swoosh
+SWOOSH_LIFE = 0.12         # seconds a swoosh stays visible
+WINDUP_PART = 0.35         # of a down-cut: the wind-up, then the strike
+STRIKE_PART = 0.7          # of a swing: the sword arrives, then holds
+HOST_TIMEOUT = 1.0         # seconds a host command keeps control of the sword
+
 
 @dataclass
 class Particle:
@@ -57,6 +60,60 @@ class Particle:
 
     def age(self, now: float) -> float:
         return (now - self.born) / self.life       # 0 = new, 1 = gone
+
+
+@dataclass
+class SwordJoint:
+    """One revolute joint driven like a hobby servo.
+
+    You give it a target angle; it gets there as fast as its velocity and
+    acceleration limits allow, braking so it stops on the target. The
+    position therefore lags the command, like real hardware. A move can
+    also be given a lower top speed (servos call it "profile velocity").
+    """
+    position: float = SWORD_REST
+    velocity: float = 0.0
+    target: float = SWORD_REST
+    lower: float = SWORD_LOWER
+    upper: float = SWORD_UPPER
+    max_velocity: float = SWORD_MAX_VELOCITY
+    max_acceleration: float = SWORD_MAX_ACCELERATION
+    move_velocity: float = math.inf     # top speed of the current move
+    history: list = field(default_factory=list)   # (time, position, velocity)
+
+    def within_limits(self, angle: float) -> bool:
+        return self.lower <= angle <= self.upper
+
+    def set_target(self, angle: float, velocity: float = math.inf) -> bool:
+        """Move toward `angle` (rad), at most `velocity` rad/s.
+
+        Returns False, and ignores the command, outside the joint limits.
+        """
+        if not self.within_limits(angle) or velocity <= 0:
+            return False
+        self.target, self.move_velocity = angle, velocity
+        return True
+
+    def step(self, dt: float, now: float) -> None:
+        error = self.target - self.position
+        top = min(self.max_velocity, self.move_velocity)
+        a = self.max_acceleration
+        # The fastest speed from which we can still brake to a stop on the
+        # target: v^2 = 2 a d. Accelerate toward it, within the limits.
+        wanted = math.copysign(min(top, math.sqrt(2 * a * abs(error))), error)
+        self.velocity += min(max(wanted - self.velocity, -a * dt), a * dt)
+        move = self.velocity * dt
+        if error and move / error >= 1.0:       # would pass the target
+            self.position, self.velocity = self.target, 0.0
+        else:
+            self.position += move
+        self.history.append((now, self.position, self.velocity))
+        self.history = [h for h in self.history if now - h[0] <= SWOOSH_LIFE]
+
+    def hold(self) -> None:
+        """Stop where it is, now (after a reset or teleport)."""
+        self.target, self.velocity, self.move_velocity = self.position, 0.0, math.inf
+        self.history.clear()
 
 
 @dataclass
@@ -97,8 +154,11 @@ class Companion:
     cooldown_until: float = -math.inf
     spawn_start: float = -math.inf   # when the last beam-in started
     spawn_landed: bool = True
-    trail: list = field(default_factory=list)       # (x, y, time, facing)
+    trail: list = field(default_factory=list)       # (x, y, time, facing, sword)
     particles: list = field(default_factory=list)   # Particle
+    sword: SwordJoint = field(default_factory=SwordJoint)
+    host_until: float = -math.inf    # a host (device port) drives the sword
+    sword_held: bool = False         # host gone: hold still until we act
 
     # animation helpers
     facing: int = 1                  # +1 = right, -1 = left (sprite mirror)
@@ -126,14 +186,21 @@ class Companion:
         self.speech = text
         self.speech_until = now + duration
 
-    def attack(self, now: float) -> None:
+    def attack(self, now: float) -> bool:
         """Start a sword swing; the faster the calls come, the faster it is.
 
         We measure how often attack() is called (a smoothed frequency, in Hz)
         and make each swing last ATTACK_FILL of the time between calls, so
         the sword keeps up with the caller. A new call always starts a new
         swing, even in the middle of one: that is a combo.
+
+        The swing itself is a short program for the sword joint (see
+        _drive_sword): odd calls cut down, even calls cut back up.
+        Returns False, and does nothing, while a host drives the sword.
         """
+        if self.is_host_controlled(now):
+            return False
+        self.sword_held = False
         gap = now - self.last_attack_call
         self.last_attack_call = now
         if gap > COMBO_RESET:
@@ -151,6 +218,25 @@ class Companion:
             duration = ATTACK_TIME
         self.attack_time = min(max(duration, MIN_ATTACK_TIME), ATTACK_TIME)
         self.attack_until = now + self.attack_time
+        return True
+
+    def host_sword(self, angle: float, now: float, velocity: float = math.inf) -> bool:
+        """A command from outside (the device port): drive the sword joint.
+
+        The host keeps control while its commands keep coming (each one
+        lasts HOST_TIMEOUT). If they stop, the sword holds where it is,
+        like a servo whose link went quiet, until the companion's own next
+        move. Returns False for a target outside the joint limits.
+        """
+        if not self.sword.set_target(angle, velocity):
+            return False
+        self.host_until = now + HOST_TIMEOUT
+        self.sword_held = True
+        self.attack_until = 0.0                # a host command ends any swing
+        return True
+
+    def is_host_controlled(self, now: float) -> bool:
+        return now < self.host_until
 
     def dash(self, distance: float, now: float) -> tuple:
         """Burst forward along the heading. Returns (ok, distance, message).
@@ -175,6 +261,8 @@ class Companion:
         self.dash_start = now
         self.dash_active = True
         self.cooldown_until = now + DASH_COOLDOWN
+        if not self.is_host_controlled(now):
+            self.sword_held = False
         if abs(ux) > 0.2:
             self.facing = 1 if ux > 0 else -1
         self.trail.clear()
@@ -271,6 +359,11 @@ class Companion:
         self.dash_active = False
         self.trail.clear()
         self.particles.clear()
+        self.sword.position = SWORD_REST
+        self.sword.hold()
+        self.attack_until = 0.0
+        self.host_until = -math.inf
+        self.sword_held = False
         self.linear = self.angular = 0.0
         self.mood = 'happy'
         self.mood_since = -math.inf
@@ -328,6 +421,8 @@ class Companion:
             self.x += dx
             self.y += dy
             bumped = self._clamp()
+        self._drive_sword(now)
+        self.sword.step(dt, now)
         self._step_effects(dt, now)
 
         # Look where we're going. Keep the old side when standing still or
@@ -351,11 +446,39 @@ class Companion:
         (x0, y0), (x1, y1) = self.dash_from, self.dash_to
         self.x, self.y = x0 + (x1 - x0) * e, y0 + (y1 - y0) * e
         if not self.trail or now - self.trail[-1][2] >= GHOST_EVERY:
-            self.trail.append((self.x, self.y, now, self.facing))
+            self.trail.append((self.x, self.y, now, self.facing,
+                               self.sword.position))
         if p >= 1.0:
             self.x, self.y = x1, y1
             self.dash_active = False              # landed
             self._impact(now)
+
+    def _drive_sword(self, now):
+        """Give the sword joint its target for this moment.
+
+        Swings are planned in time: each phase asks for just the speed that
+        gets the sword there by the end of the phase. When that is more than
+        the joint can do, it simply arrives late: fast combos are limited by
+        the "hardware", not by the animation.
+        """
+        sword = self.sword
+        if self.is_host_controlled(now) or self.sword_held:
+            return                                # the host's target stands
+        if self.is_attacking(now):
+            p = self.attack_progress(now)
+            if self.combo % 2 == 1 and p < WINDUP_PART:
+                target, phase_end = SWORD_WINDUP, WINDUP_PART
+            elif self.combo % 2 == 1:
+                target, phase_end = SWORD_STRIKE, STRIKE_PART
+            else:
+                target, phase_end = SWORD_WINDUP, STRIKE_PART   # up-cut
+            left = (phase_end - p) * self.attack_time
+            speed = abs(target - sword.position) / left if left > 1e-3 else math.inf
+            sword.set_target(target, max(speed, SWORD_RELAX_SPEED))
+        elif self.dash_active:
+            sword.set_target(SWORD_CHARGE)
+        else:
+            sword.set_target(SWORD_REST, SWORD_RELAX_SPEED)
 
     def _step_effects(self, dt, now):
         self.trail = [t for t in self.trail if now - t[2] < GHOST_LIFE]
