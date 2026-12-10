@@ -1,5 +1,6 @@
 FROM ros:jazzy-ros-base
 
+COPY companion_interfaces/package.xml /tmp/deps/companion_interfaces/package.xml
 COPY companion_sim/package.xml /tmp/deps/companion_sim/package.xml
 RUN apt-get update \
     && rosdep update --rosdistro "$ROS_DISTRO" \

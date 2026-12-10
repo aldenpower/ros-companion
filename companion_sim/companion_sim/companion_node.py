@@ -1,7 +1,3 @@
-"""The companion node: a pixel-art warrior that lives on your Wayland desktop.
-
-"""
-
 import math
 import os
 import signal
@@ -12,30 +8,30 @@ import time
 import gi
 
 gi.require_version('Gtk', '4.0')
-from gi.repository import Gio, GLib, Gtk
+from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
-from companion_interfaces.srv import Dash
-from companion_interfaces.action import GoTo
-from rclpy.action import ActionServer, CancelResponse, GoalResponse
-
-import rclpy
-from geometry_msgs.msg import Pose2D, Twist
-from rclpy.node import Node
-from rclpy.executors import MultiThreadedExecutor
-from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
-from std_msgs.msg import String
+import rclpy  # noqa: E402
+from companion_interfaces.action import GoTo  # noqa: E402
+from companion_interfaces.srv import Dash  # noqa: E402
+from geometry_msgs.msg import Pose2D, Twist  # noqa: E402
 from rcl_interfaces.msg import SetParametersResult  # noqa: E402
+from rclpy.action import ActionServer, CancelResponse, GoalResponse  # noqa: E402
+from rclpy.callback_groups import ReentrantCallbackGroup  # noqa: E402
+from rclpy.executors import MultiThreadedExecutor  # noqa: E402
+from rclpy.node import Node  # noqa: E402
+from std_msgs.msg import String  # noqa: E402
+from std_srvs.srv import Empty, Trigger  # noqa: E402
 
-from . import sprites
-from .drawing import (bubble_width, draw_companion, draw_effects, hex_to_rgb)
-from .model import GOTO_TOLERANCE, MOODS, Companion
-
-from std_srvs.srv import Trigger, Empty
+from . import sprites  # noqa: E402
+from .drawing import (bubble_width, draw_companion, draw_effects,  # noqa: E402
+                      draw_scene, hex_to_rgb)
+from .model import GOTO_TOLERANCE, MOODS, Companion  # noqa: E402
 
 FRAME_MS = 16
-GOTO_HZ = 30.0
-GOTO_DEFAULT_SPEED = 3.0
+GOTO_HZ = 30.0             # control loop rate of a go-to goal
+GOTO_DEFAULT_SPEED = 3.0   # m/s when the goal says speed: 0
 LAYER_SHELL_LIB = 'libgtk4-layer-shell.so.0'
+
 
 class CompanionNode(Node):
 
@@ -56,17 +52,18 @@ class CompanionNode(Node):
         self._apply_spawn(self.get_parameter('spawn_x').value,
                           self.get_parameter('spawn_y').value,
                           self.get_parameter('spawn_theta').value)
-
         self.model.reset()
         self.add_on_set_parameters_callback(self._on_params)
 
         self.create_subscription(Twist, '/companion/cmd_vel', self._on_cmd_vel, 10)
-
+        self.create_subscription(String, '/companion/mood', self._on_mood, 10)
+        self.create_subscription(String, '/companion/say', self._on_say, 10)
         self.pose_pub = self.create_publisher(Pose2D, '/companion/pose', 10)
         self.create_service(Empty, '/companion/reset', self._on_reset)
         self.create_service(Trigger, '/companion/attack', self._on_attack)
         self.create_service(Dash, '/companion/dash', self._on_dash)
-
+        # Reentrant group: goal and cancel requests are handled even while
+        # another goal's execute loop is running.
         self.goto_server = ActionServer(
             self, GoTo, '/companion/goto',
             execute_callback=self._execute_goto,
@@ -79,11 +76,35 @@ class CompanionNode(Node):
         self.get_logger().info(
             f'Companion spawned at x={m.x:.2f} y={m.y:.2f} '
             f'theta={m.theta:.2f} in a {m.width:.1f} x {m.height:.1f} m world{extra}')
+
+    # ---- topic and service callbacks (ROS thread) --------------------------
+
     def _on_cmd_vel(self, msg: Twist):
         with self.lock:
             if self._goto is not None:
                 self._stop_goto('cmd_vel took over')
             self.model.set_velocity(msg.linear.x, msg.angular.z, time.monotonic())
+
+    def _on_mood(self, msg: String):
+        with self.lock:
+            ok = self.model.set_mood(msg.data, time.monotonic())
+        if not ok:
+            self.get_logger().warn(
+                f'Unknown mood {msg.data!r}, try one of: {", ".join(MOODS)}')
+
+    def _on_say(self, msg: String):
+        with self.lock:
+            self.model.say(msg.data, time.monotonic())
+
+    def _on_reset(self, request, response):
+        with self.lock:
+            if self._goto is not None:
+                self._stop_goto('reset')
+            self.model.reset()
+            self.model.beam_in(time.monotonic())      # arrive in a beam of light
+            x, y = self.model.x, self.model.y
+        self.get_logger().info(f'Reset to the spawn point x={x:.2f} y={y:.2f}')
+        return response
 
     def _on_attack(self, request, response):
         with self.lock:
@@ -97,6 +118,7 @@ class CompanionNode(Node):
             response.message = (f'Hyah! combo x{combo} at {rate:.1f} calls/s '
                                 f'-> swing {swing * 1000:.0f} ms')
         return response
+
     def _on_dash(self, request, response):
         with self.lock:
             ok, distance, message = self.model.dash(request.distance, time.monotonic())
@@ -104,10 +126,34 @@ class CompanionNode(Node):
         if not ok:
             self.get_logger().info(f'Dash refused: {message}')
         return response
+
     def _apply_spawn(self, x, y, theta):
         """Negative x or y means 'center of the world' (its size may not be
         known yet: in overlay mode it comes from the monitor)."""
         self.model.set_spawn(x if x >= 0 else None, y if y >= 0 else None, theta)
+
+    def _on_params(self, params):
+        new = {p.name: p.value for p in params}
+        if 'body_color' in new:
+            try:
+                self.body_rgb = hex_to_rgb(new['body_color'])
+            except (ValueError, AttributeError) as e:
+                return SetParametersResult(successful=False, reason=str(e))
+        for name in ('pixel_size', 'pixels_per_meter'):
+            if name in new:
+                return SetParametersResult(
+                    successful=False, reason=f'{name} is read at startup only')
+        if {'spawn_x', 'spawn_y', 'spawn_theta'} & new.keys():
+            get = self.get_parameter
+            with self.lock:
+                self._apply_spawn(new.get('spawn_x', get('spawn_x').value),
+                                  new.get('spawn_y', get('spawn_y').value),
+                                  new.get('spawn_theta', get('spawn_theta').value))
+            self.get_logger().info('Spawn point changed; call /companion/reset to go there')
+        return SetParametersResult(successful=True)
+
+    # ---- the go-to action (ROS thread) ---------------------------------------
+
     def _on_goto_goal(self, goal):
         """Accept or reject a goal *before* it starts running."""
         with self.lock:
@@ -123,6 +169,7 @@ class CompanionNode(Node):
             self.get_logger().warn('Rejected go-to: speed must be >= 0')
             return GoalResponse.REJECT
         return GoalResponse.ACCEPT
+
     def _stop_goto(self, reason):
         """Take control away from the running goal (call with the lock held)."""
         self._goto = None
@@ -131,15 +178,7 @@ class CompanionNode(Node):
     def stop_all_goals(self):
         with self.lock:
             self._stop_goto('shutting down')
-    def _on_reset(self, request, response):
-        with self.lock:
-            if self._goto is not None:
-                self._stop_goto('reset')
-            self.model.reset()
-            self.model.beam_in(time.monotonic())      # arrive in a beam of light
-            x, y = self.model.x, self.model.y
-        self.get_logger().info(f'Reset to the spawn point x={x:.2f} y={y:.2f}')
-        return response
+
     def _execute_goto(self, goal_handle):
         """Runs for as long as the walk takes: a small control loop."""
         goal = goal_handle.request
@@ -188,25 +227,8 @@ class CompanionNode(Node):
             f'{traveled:.2f} m in {result.elapsed_time:.1f} s')
         return result
 
-    def _on_params(self, params):
-        new = {p.name: p.value for p in params}
-        if 'body_color' in new:
-            try:
-                self.body_rgb = hex_to_rgb(new['body_color'])
-            except (ValueError, AttributeError) as e:
-                return SetParametersResult(successful=False, reason=str(e))
-        for name in ('pixel_size', 'pixels_per_meter'):
-            if name in new:
-                return SetParametersResult(
-                    successful=False, reason=f'{name} is read at startup only')
-        if {'spawn_x', 'spawn_y', 'spawn_theta'} & new.keys():
-            get = self.get_parameter
-            with self.lock:
-                self._apply_spawn(new.get('spawn_x', get('spawn_x').value),
-                                  new.get('spawn_y', get('spawn_y').value),
-                                  new.get('spawn_theta', get('spawn_theta').value))
-            self.get_logger().info('Spawn point changed; call /companion/reset to go there')
-        return SetParametersResult(successful=True)
+    # ---- called once per frame by the GUI (GTK thread, lock held) ------------
+
     def update(self, dt: float, now: float):
         if self.model.step(dt, now):
             self.get_logger().warn('Ouch! Hit the wall', throttle_duration_sec=1.0)
@@ -239,13 +261,11 @@ class FrameLoop:
 
 
 class CompanionOverlay(FrameLoop):
-
     SURFACE_W, SURFACE_H = 360, 220
 
     def __init__(self, app, node):
         self.node = node
         gi.require_version('Gtk4LayerShell', '1.0')
-
         import cairo
         from gi.repository import Gdk
         from gi.repository import Gtk4LayerShell as LayerShell
@@ -269,7 +289,7 @@ class CompanionOverlay(FrameLoop):
             m = node.model
             m.radius = sprites.FRAME_HEIGHT / 2 * self.px / self.ppm
             m.resize(self.screen_w / self.ppm, self.screen_h / self.ppm)
-            m.reset()
+            m.reset()       # back to the spawn point, now that we know the size
             m.beam_in(time.monotonic())
 
         # Transparent background for our window only.
@@ -305,6 +325,10 @@ class CompanionOverlay(FrameLoop):
         super().__init__(node)
         node.log_spawn(f' ({self.screen_w}x{self.screen_h} px screen)')
 
+    def _to_screen(self, x, y):
+        """World meters (y up) -> screen pixels (y down)."""
+        return x * self.ppm, self.screen_h - y * self.ppm
+
     def after_update(self):
         m = self.node.model
         pts = [self._to_screen(m.x, m.y)]
@@ -332,10 +356,6 @@ class CompanionOverlay(FrameLoop):
             self.LayerShell.set_margin(self.window, self.LayerShell.Edge.TOP, top)
             self.margins = (left, top)
 
-    def _to_screen(self, x, y):
-        """World meters (y up) -> screen pixels (y down)."""
-        return x * self.ppm, self.screen_h - y * self.ppm
-
     def _draw(self, _area, cr, _width, _height):
         ox, oy = self.origin
 
@@ -350,40 +370,33 @@ class CompanionOverlay(FrameLoop):
             draw_effects(cr, to_surface, self.ppm, self.px, m, now, rgb, 'front')
 
 
-def main(args=None):
+def main(args=None, mode='window'):
     rclpy.init(args=args if args is not None else sys.argv)
     node = CompanionNode()
-
+    # ROS runs in its own thread; GTK keeps the main thread.
     executor = MultiThreadedExecutor()
     executor.add_node(node)
-
-    def ros_spin():
-        node.get_logger().info('ROS executor starting')
-
-        try:
-            executor.spin()
-        except Exception as e:
-            node.get_logger().error(f'ROS executor failed: {e}')
-            raise
-
-    # ROS spins in a background daemon thread so the main thread stays free.
-    ros_thread = threading.Thread(target=ros_spin, daemon=True)
+    ros_thread = threading.Thread(target=executor.spin, daemon=True)
     ros_thread.start()
 
-    view = CompanionOverlay
+    view = CompanionOverlay if mode == 'overlay' else CompanionWindow
     app = Gtk.Application(application_id='org.ros.companion_sim',
                           flags=Gio.ApplicationFlags.NON_UNIQUE)
-
     app.connect('activate', lambda a: view(a, node))
+    # Ctrl+C in the terminal closes the window cleanly. Return SOURCE_CONTINUE
+    # so the handler stays installed: `ros2 launch` may send a second SIGINT
+    # while we shut down, and without a handler it would kill us mid-cleanup.
     def on_sigint():
         app.quit()
         return GLib.SOURCE_CONTINUE
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, sig, on_sigint)
+
     try:
         app.run(None)  # None: don't let GTK parse the --ros-args
     finally:
+        node.stop_all_goals()          # let running go-to loops finish first
         executor.shutdown(timeout_sec=2.0)
         node.destroy_node()
         rclpy.try_shutdown()
@@ -391,11 +404,13 @@ def main(args=None):
 
 
 def main_overlay(args=None):
+    # gtk4-layer-shell must be loaded before libwayland-client, which Python
+    # can't guarantee on its own: restart ourselves once with LD_PRELOAD.
     preload = os.environ.get('LD_PRELOAD', '')
     if LAYER_SHELL_LIB not in preload:
         os.environ['LD_PRELOAD'] = ':'.join(filter(None, [LAYER_SHELL_LIB, preload]))
         os.execv(sys.executable, [sys.executable, *sys.argv])
-    main(args)
+    main(args, mode='overlay')
 
 
 if __name__ == '__main__':
