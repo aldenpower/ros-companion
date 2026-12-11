@@ -1,3 +1,11 @@
+"""Pixel-art sprites, written as text so anyone can edit them by hand.
+
+Each sprite is a list of equal-length strings; one character = one pixel.
+'.' is transparent, every other character is looked up in PALETTE.
+All frames face RIGHT; the drawing code mirrors them to face left.
+The tunic ('B') and its shade ('b') take the `body_color` parameter.
+"""
+
 import functools
 import math
 

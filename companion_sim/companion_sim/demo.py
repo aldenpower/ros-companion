@@ -1,3 +1,22 @@
+"""demo: a guided tour of everything the companion can do (~1.5 min).
+
+Start a companion first (ros2 run companion_sim companion_overlay), then:
+  ros2 run companion_sim demo
+
+Every chapter uses one kind of ROS interface, and the companion narrates it
+in its speech bubble. Read the code as a cheat sheet: it is written as a
+plain top-to-bottom script.
+
+Why blocking calls are fine here (unlike in trainer.py): the node is spun by
+an executor in a *background thread*, so while this main thread waits in
+client.call(...) or wait(future), that thread is free to deliver the
+response. Inside a callback of a single-threaded node, the same call would
+deadlock.
+
+Gotcha: rclpy's Future.result() does NOT wait. It returns None if the
+answer hasn't arrived yet. Use wait(future) below (or a done-callback).
+"""
+
 import math
 import threading
 import time
@@ -5,7 +24,7 @@ import time
 import rclpy
 from action_msgs.msg import GoalStatus
 from companion_interfaces.action import GoTo
-from companion_interfaces.srv import Dash
+from companion_interfaces.srv import Dash, Leap
 from geometry_msgs.msg import Pose2D, Twist
 from rcl_interfaces.msg import Parameter, ParameterType, ParameterValue
 from rcl_interfaces.srv import SetParameters
@@ -41,6 +60,7 @@ class Demo(Node):
         self.reset_cli = self.create_client(Empty, '/companion/reset')
         self.attack_cli = self.create_client(Trigger, '/companion/attack')
         self.dash_cli = self.create_client(Dash, '/companion/dash')
+        self.leap_cli = self.create_client(Leap, '/companion/leap')
         self.param_cli = self.create_client(SetParameters, '/companion/set_parameters')
         self.goto = ActionClient(self, GoTo, '/companion/goto')
 
@@ -101,6 +121,15 @@ class Demo(Node):
         r = self.dash_cli.call(Dash.Request(distance=float(distance)))
         self.get_logger().info(f'  dash: success={r.success} distance={r.distance:.2f} '
                                f'"{r.message}"')
+        return r
+
+    def leap(self, x, y):
+        """Service: Leap.srv answers at takeoff; we wait out the flight."""
+        r = self.leap_cli.call(Leap.Request(x=float(x), y=float(y)))
+        self.get_logger().info(f'  leap: success={r.success} distance={r.distance:.2f} '
+                               f'flight={r.flight_time:.2f} s "{r.message}"')
+        if r.success:
+            time.sleep(r.flight_time)
         return r
 
     def go_to(self, x, y, speed=0.0, cancel_after=None):
@@ -220,7 +249,19 @@ class Demo(Node):
             time.sleep(1 / 10)
         time.sleep(1.0)
 
-        self.chapter(9, 'Back home')
+        self.chapter(9, 'Services: /companion/leap (custom Leap.srv)')
+        self.go_to(*home)
+        self.say('Service leap: watch the ground!', 0.4)
+        self.leap(home[0] + 3.0, home[1])
+        time.sleep(1.2)
+        self.say('And back, over there!', 0.4)
+        self.leap(home[0] - 2.5, home[1] + 1.0)
+        time.sleep(0.3)
+        self.say('Leap again right away? Cooldown!', 0.2)
+        self.leap(home[0], home[1])
+        time.sleep(1.5)
+
+        self.chapter(10, 'Back home')
         self.go_to(*home)
         self.turn_to(0.0)
         self.mood_pub.publish(String(data='happy'))

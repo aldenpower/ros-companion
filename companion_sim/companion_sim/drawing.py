@@ -1,4 +1,4 @@
-"""Draw the companion (and, in window mode, its world) with Cairo.
+"""Draw the companion and its effects with Cairo.
 
 Only depends on pycairo + the model, so you can render to a PNG without a
 window (see test/test_drawing.py) or call it from any GUI toolkit.
@@ -10,18 +10,16 @@ import random
 import cairo
 
 from . import sprites
-from .model import (BEAM_FALL, DASH_TIME, GHOST_LIFE, IMPACT_TIME,
-                    SPAWN_TIME, SPEED_LINES_AFTER, SWOOSH_LIFE, SWOOSH_SPEED,
-                    Companion)
+from .model import (BEAM_FALL, CRACK_GROW, CRACK_LIFE, DASH_TIME, GHOST_LIFE,
+                    GROUND_TILT, SPAWN_TIME, SPEED_LINES_AFTER, SWOOSH_LIFE,
+                    SWOOSH_SPEED, Companion)
 
 BEAM_GOLD = (1.0, 0.86, 0.45)
 
+ROCKS = ((0.45, 0.39, 0.33), (0.58, 0.51, 0.43), (0.34, 0.30, 0.26))
 FURY_SPEED = 50.0   # sword rad/s at which the swoosh is fully orange
 LUNGE_FROM = 1.0    # rad: a sword this far forward makes the body lean in
 
-BACKGROUND = (0.13, 0.15, 0.20)
-OUTSIDE = (0.07, 0.08, 0.10)
-GRID = (1, 1, 1, 0.05)
 ANCHOR_X = 7.5      # sprite column under the character's center (facing right)
 
 
@@ -38,51 +36,32 @@ def sprite_size(px: int) -> tuple:
     return sprites.WIDTH * px, sprites.FRAME_HEIGHT * px
 
 
-# ---- window mode: an 11 x 11 m world with a grid ---------------------------
+# ---- one whole frame -------------------------------------------------------------
 
-def draw_scene(cr, width: int, height: int, comp: Companion, now: float,
+def draw_frame(cr, to_screen, ppm, px: int, comp: Companion, now: float,
                body_rgb=(0.49, 0.78, 0.89)) -> None:
-    scale = min(width / comp.width, height / comp.height)   # pixels per meter
-    side_w, side_h = comp.width * scale, comp.height * scale
-    ox, oy = (width - side_w) / 2, (height - side_h) / 2   # center the world
-
-    # Outside the world is darker, so the walls are obvious.
-    cr.set_source_rgb(*OUTSIDE)
-    cr.paint()
-    cr.rectangle(ox, oy, side_w, side_h)
-    cr.set_source_rgb(*BACKGROUND)
-    cr.fill()
-
-    # A 1 m grid so students can "see" coordinates.
-    cr.set_source_rgba(*GRID)
-    cr.set_line_width(1)
-    for i in range(int(comp.width) + 1):
-        cr.move_to(ox + i * scale, oy)
-        cr.line_to(ox + i * scale, oy + side_h)
-    for i in range(int(comp.height) + 1):
-        cr.move_to(ox, oy + i * scale)
-        cr.line_to(ox + side_w, oy + i * scale)
-    cr.stroke()
-
-    # Pick a pixel size so the sprite is about as tall as the body diameter.
-    px = max(1, round(2 * comp.radius * scale / sprites.FRAME_HEIGHT))
-    # World (meters, y up) -> screen (pixels, y down).
-    def to_screen(x, y):
-        return ox + x * scale, oy + (comp.height - y) * scale
-
-    draw_effects(cr, to_screen, scale, px, comp, now, body_rgb, 'back')
+    """Effects behind, the companion, effects in front, on a transparent
+    surface. to_screen(x, y) maps world meters to surface pixels; ppm is
+    pixels per meter and px screen pixels per sprite pixel."""
+    draw_effects(cr, to_screen, ppm, px, comp, now, body_rgb, 'back')
     draw_companion(cr, *to_screen(comp.x, comp.y), px, comp, now, body_rgb)
-    draw_effects(cr, to_screen, scale, px, comp, now, body_rgb, 'front')
+    draw_effects(cr, to_screen, ppm, px, comp, now, body_rgb, 'front')
 
 
-# ---- the companion itself (used by both window and overlay modes) ----------
+# ---- the companion itself -----------------------------------------------------
 
 def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
                    body_rgb=(0.49, 0.78, 0.89)) -> None:
     """Draw the companion centered on screen point (cx, cy)."""
     cx, cy = round(cx), round(cy)            # whole pixels keep the art crisp
     w, h = sprite_size(px)
-    top = cy - h // 2
+    ground_top = cy - h // 2                  # where the feet touch the ground
+    # In a leap the body rises above its shadow. The sprite is 2 radii tall,
+    # which gives the pixels per meter.
+    lift = round(comp.altitude(now) * sprites.FRAME_HEIGHT * px / (2 * comp.radius))
+    if comp.is_crouching(now):
+        lift = -px                            # bent knees: one pixel lower
+    top = ground_top - lift
     attacking = comp.is_attacking(now)
     formed = comp.materialized(now)           # 0..1 while beaming in
     if formed <= 0.0:
@@ -97,6 +76,8 @@ def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
     angle = comp.sword.position
     if angle > LUNGE_FROM:
         body = 'lunge'                        # sword out in front: lean in
+    elif comp.leap_active and comp.leap_took_off:
+        body = 'walk'                         # legs apart, in the air
     elif comp.is_moving():
         # Alternate feet every half body-radius walked (or on a timer when
         # only turning on the spot).
@@ -111,10 +92,11 @@ def draw_companion(cr, cx, cy, px: int, comp: Companion, now: float,
     cr.save()
     cr.set_antialias(cairo.ANTIALIAS_NONE)
 
-    # Shadow under the feet.
+    # Shadow under the feet: on the ground, smaller the higher we are.
+    shrink = 1 / (1 + max(lift, 0) / (1.5 * h))
     cr.save()
-    cr.translate(cx, top + h - px // 2)
-    cr.scale(formed, 0.25 * formed)
+    cr.translate(cx, ground_top + h - px // 2)
+    cr.scale(formed * shrink, 0.25 * formed * shrink)
     cr.arc(0, 0, 5 * px, 0, 2 * math.pi)
     cr.restore()
     cr.set_source_rgba(0, 0, 0, 0.3)
@@ -200,12 +182,14 @@ def draw_effects(cr, to_screen, ppm, px, comp: Companion, now: float,
     """
     cr.save()
     if layer == 'back':
+        _draw_cracks(cr, to_screen, ppm, px, comp, now)
         _draw_beam(cr, to_screen, ppm, px, comp, now)
         _draw_spawn_rings(cr, to_screen, ppm, px, comp, now)
         _draw_speed_lines(cr, to_screen, ppm, px, comp, now)
         _draw_ghosts(cr, to_screen, px, comp, now, body_rgb)
         _draw_impact_ring(cr, to_screen, ppm, px, comp, now)
         _draw_particles(cr, to_screen, px, comp, now, 'dust')
+        _draw_particles(cr, to_screen, px, comp, now, 'rock')   # behind the body
     else:
         _draw_particles(cr, to_screen, px, comp, now, 'spark')
         _draw_particles(cr, to_screen, px, comp, now, 'mote')
@@ -333,24 +317,69 @@ def _draw_ghosts(cr, to_screen, px, comp, now, body_rgb):
 
 
 def _draw_impact_ring(cr, to_screen, ppm, px, comp, now):
-    """A flat shockwave on the ground where the dash lands."""
-    if comp.dash_active:
-        return
-    age = (now - (comp.dash_start + DASH_TIME)) / IMPACT_TIME
-    if not 0 <= age < 1:
-        return
-    x, y = comp.dash_to
-    sx, sy = to_screen(x, y - comp.radius * 0.85)      # at the feet
-    radius = comp.radius * ppm * (0.4 + 2.2 * age)
+    """Flat shockwaves on the ground where a dash or a leap lands."""
+    for x, y, born, size, life in comp.impacts:
+        age = (now - born) / life
+        if not 0 <= age < 1:
+            continue
+        sx, sy = to_screen(x, y - comp.radius * 0.85)      # at the feet
+        radius = comp.radius * ppm * size * (0.4 + 2.2 * age)
+        cr.save()
+        cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
+        cr.translate(sx, sy)
+        cr.scale(1.0, 0.3)
+        cr.arc(0, 0, radius, 0, 2 * math.pi)
+        cr.restore()
+        cr.set_source_rgba(1.0, 0.95, 0.8, 0.9 * (1 - age))
+        cr.set_line_width(max(1.0, px * 2.0 * size * (1 - age)))
+        cr.stroke()
+
+
+def _draw_cracks(cr, to_screen, ppm, px, comp, now):
+    """Where a leap landed: a dent and jagged cracks spreading out.
+
+    The cracks lie on the ground, seen at an angle (depth squashed by
+    GROUND_TILT). They shoot out in CRACK_GROW seconds, glow hot from the
+    impact for a moment, then fade.
+    """
     cr.save()
-    cr.set_antialias(cairo.ANTIALIAS_DEFAULT)
-    cr.translate(sx, sy)
-    cr.scale(1.0, 0.3)
-    cr.arc(0, 0, radius, 0, 2 * math.pi)
+    cr.set_antialias(cairo.ANTIALIAS_NONE)
+    cr.set_line_cap(cairo.LINE_CAP_SQUARE)
+    cr.set_line_join(cairo.LINE_JOIN_MITER)
+    for x, feet, born, lines in comp.cracks:
+        t = now - born
+        if not 0 <= t < CRACK_LIFE:
+            continue
+        fade = min(1.0, (CRACK_LIFE - t) / (0.4 * CRACK_LIFE))
+        grow = min(1.0, t / CRACK_GROW)
+        heat = max(0.0, 1 - t / 0.5)
+        sx, sy = to_screen(x, feet)
+
+        def point(across, depth):
+            return round(sx + across * ppm), round(sy + depth * ppm * GROUND_TILT)
+
+        # the dent
+        cr.save()
+        cr.translate(sx, sy)
+        cr.scale(1.0, GROUND_TILT)
+        cr.arc(0, 0, 0.3 * comp.radius / 0.6 * ppm, 0, 2 * math.pi)
+        cr.restore()
+        cr.set_source_rgba(0.12, 0.09, 0.07, 0.45 * fade)
+        cr.fill()
+        # dark cracks, then the same lines glowing hot right after the impact
+        for width, color in ((px, (0.10, 0.08, 0.07, 0.9 * fade)),
+                             (px, (1.0, 0.55 + 0.35 * heat, 0.15, heat * fade))):
+            if color[3] <= 0:
+                continue
+            cr.set_source_rgba(*color)
+            cr.set_line_width(width)
+            for line in lines:
+                shown = max(2, math.ceil(len(line) * grow))
+                cr.move_to(*point(*line[0]))
+                for p in line[1:shown]:
+                    cr.line_to(*point(*p))
+                cr.stroke()
     cr.restore()
-    cr.set_source_rgba(1.0, 0.95, 0.8, 0.9 * (1 - age))
-    cr.set_line_width(max(1.0, px * 2.0 * (1 - age)))
-    cr.stroke()
 
 
 def _draw_particles(cr, to_screen, px, comp, now, kind):
@@ -365,6 +394,19 @@ def _draw_particles(cr, to_screen, px, comp, now, kind):
         if kind == 'dust':                             # grows and fades
             size = p.size * px * (1 + age)
             cr.set_source_rgba(0.86, 0.82, 0.74, 0.7 * (1 - age))
+        elif kind == 'rock':                           # a chunk of ground
+            size = p.size * px
+            color = ROCKS[int(p.size * 10) % len(ROCKS)]
+            fade = min(1.0, (1 - age) / 0.25)
+            x0, y0 = round(sx - size / 2), round(sy - size / 2)
+            n = max(1, round(size))
+            cr.set_source_rgba(*sprites.PALETTE['K'], fade)    # outline
+            cr.rectangle(x0 - px // 2, y0 - px // 2, n + px // 2 * 2, n + px // 2 * 2)
+            cr.fill()
+            cr.set_source_rgba(*color, fade)
+            cr.rectangle(x0, y0, n, n)
+            cr.fill()
+            continue
         elif kind == 'mote':                           # twinkling light
             size = p.size * px
             twinkle = 0.6 + 0.4 * math.sin((now - p.born) * 25 + p.size * 7)

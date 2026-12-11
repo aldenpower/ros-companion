@@ -1,3 +1,50 @@
+"""The companion node: a pixel-art warrior that lives on your Wayland desktop.
+
+Executable: companion_overlay. The warrior walks on top of your whole desktop,
+in a transparent, click-through layer (wlroots-style compositors such as
+Hyprland or Sway, and KDE; needs gtk4-layer-shell). The world is your
+monitor, in meters: pixels_per_meter sets the scale.
+
+ROS interface:
+
+  Subscriptions
+    /companion/cmd_vel   geometry_msgs/Twist   linear.x + angular.z drive it
+                                               (takes over from a go-to goal)
+    /companion/mood      std_msgs/String       happy | sad | sleepy | surprised
+    /companion/say       std_msgs/String       show a speech bubble for 3 s
+  Publications
+    /companion/pose      geometry_msgs/Pose2D  x, y (meters), theta (rad)
+  Services
+    /companion/reset     std_srvs/Empty        beam back to the spawn pose
+    /companion/attack    std_srvs/Trigger      swing the sword; call it faster
+                                               (e.g. -r 10) for faster swings
+    /companion/dash      companion_interfaces/Dash   burst forward along the
+                                               heading (1 s cooldown)
+    /companion/leap      companion_interfaces/Leap   jump to (x, y) and land
+                                               with a ground-breaking strike
+                                               (takes over from a go-to goal)
+  Actions
+    /companion/goto      companion_interfaces/GoTo   walk to (x, y), with
+                                               distance_remaining feedback
+  Parameters
+    body_color           string  '#rrggbb' tunic color, can change at runtime
+    spawn_x, spawn_y     double  where it appears (meters); < 0 = center
+    spawn_theta          double  heading at spawn (radians)
+    pixel_size           int     screen pixels per sprite pixel
+    pixels_per_meter     double  how big a meter is on screen
+    device_path          string  where the sword's device port appears
+                                 (default /tmp/companion_tty; '' = none)
+
+Device port: the sword is a joint you can also drive from outside, over a
+pseudo-serial line, like hardware behind /dev/ttyUSB0. See device.py.
+
+Threads: GTK and ROS each get one.
+  GTK owns the main thread: a ~60 Hz timer steps the model and redraws.
+  ROS spins a MultiThreadedExecutor in a background thread, so a go-to goal
+  can run its control loop for seconds while topics and services keep
+  flowing. Both threads touch the model, so every access holds self.lock.
+"""
+
 import math
 import os
 import signal
@@ -12,7 +59,7 @@ from gi.repository import Gio, GLib, Gtk  # noqa: E402
 
 import rclpy  # noqa: E402
 from companion_interfaces.action import GoTo  # noqa: E402
-from companion_interfaces.srv import Dash  # noqa: E402
+from companion_interfaces.srv import Dash, Leap  # noqa: E402
 from geometry_msgs.msg import Pose2D, Twist  # noqa: E402
 from rcl_interfaces.msg import SetParametersResult  # noqa: E402
 from rclpy.action import ActionServer, CancelResponse, GoalResponse  # noqa: E402
@@ -24,8 +71,7 @@ from std_srvs.srv import Empty, Trigger  # noqa: E402
 
 from . import sprites  # noqa: E402
 from .device import DEFAULT_PATH, DevicePort  # noqa: E402
-from .drawing import (bubble_width, draw_companion, draw_effects,  # noqa: E402
-                      draw_scene, hex_to_rgb)
+from .drawing import bubble_width, draw_frame, hex_to_rgb  # noqa: E402
 from .model import GOTO_TOLERANCE, MOODS, Companion  # noqa: E402
 
 FRAME_MS = 16
@@ -71,6 +117,7 @@ class CompanionNode(Node):
         self.create_service(Empty, '/companion/reset', self._on_reset)
         self.create_service(Trigger, '/companion/attack', self._on_attack)
         self.create_service(Dash, '/companion/dash', self._on_dash)
+        self.create_service(Leap, '/companion/leap', self._on_leap)
         # Reentrant group: goal and cancel requests are handled even while
         # another goal's execute loop is running.
         self.goto_server = ActionServer(
@@ -138,9 +185,21 @@ class CompanionNode(Node):
             self.get_logger().info(f'Dash refused: {message}')
         return response
 
+    def _on_leap(self, request, response):
+        with self.lock:
+            ok, distance, flight, message = self.model.leap(
+                request.x, request.y, time.monotonic())
+            if ok and self._goto is not None:
+                self._stop_goto('a leap took over')
+        response.success, response.message = ok, message
+        response.distance, response.flight_time = distance, flight
+        if not ok:
+            self.get_logger().info(f'Leap refused: {message}')
+        return response
+
     def _apply_spawn(self, x, y, theta):
         """Negative x or y means 'center of the world' (its size may not be
-        known yet: in overlay mode it comes from the monitor)."""
+        known yet: it comes from the monitor)."""
         self.model.set_spawn(x if x >= 0 else None, y if y >= 0 else None, theta)
 
     def _on_params(self, params):
@@ -247,31 +306,15 @@ class CompanionNode(Node):
         self.pose_pub.publish(msg)
 
 
-class FrameLoop:
-    """Shared per-frame logic: step the model, then redraw."""
+class CompanionOverlay:
+    """The warrior on top of the whole desktop.
 
-    def __init__(self, node: CompanionNode):
-        self.node = node
-        self.last = time.monotonic()
-        GLib.timeout_add(FRAME_MS, self._tick)
+    The trick: instead of one transparent full-screen surface (expensive to
+    repaint), use a small transparent layer-shell surface and move it around
+    the screen by changing its margins from the top-left corner. While dash
+    effects are alive the surface grows to cover them, then shrinks back.
+    """
 
-    def _tick(self):
-        if not rclpy.ok():
-            self.window.get_application().quit()
-            return GLib.SOURCE_REMOVE
-        now = time.monotonic()
-        with self.node.lock:
-            self.node.update(now - self.last, now)
-            self.after_update()
-        self.last = now
-        self.area.queue_draw()
-        return GLib.SOURCE_CONTINUE
-
-    def after_update(self):
-        pass
-
-
-class CompanionOverlay(FrameLoop):
     SURFACE_W, SURFACE_H = 360, 220
 
     def __init__(self, app, node):
@@ -333,8 +376,22 @@ class CompanionOverlay(FrameLoop):
         self.after_update()
         win.present()
 
-        super().__init__(node)
+        self.last = time.monotonic()
+        GLib.timeout_add(FRAME_MS, self._tick)
         node.log_spawn(f' ({self.screen_w}x{self.screen_h} px screen)')
+
+    def _tick(self):
+        """Once per frame: step the model, follow it around, redraw."""
+        if not rclpy.ok():
+            self.window.get_application().quit()
+            return GLib.SOURCE_REMOVE
+        now = time.monotonic()
+        with self.node.lock:
+            self.node.update(now - self.last, now)
+            self.after_update()
+        self.last = now
+        self.area.queue_draw()
+        return GLib.SOURCE_CONTINUE
 
     def _to_screen(self, x, y):
         """World meters (y up) -> screen pixels (y down)."""
@@ -375,13 +432,11 @@ class CompanionOverlay(FrameLoop):
             return sx - ox, sy - oy
 
         with self.node.lock:
-            m, now, rgb = self.node.model, time.monotonic(), self.node.body_rgb
-            draw_effects(cr, to_surface, self.ppm, self.px, m, now, rgb, 'back')
-            draw_companion(cr, *to_surface(m.x, m.y), self.px, m, now, rgb)
-            draw_effects(cr, to_surface, self.ppm, self.px, m, now, rgb, 'front')
+            draw_frame(cr, to_surface, self.ppm, self.px, self.node.model,
+                       time.monotonic(), self.node.body_rgb)
 
 
-def main(args=None, mode='window'):
+def _run(args=None):
     rclpy.init(args=args if args is not None else sys.argv)
     node = CompanionNode()
     # ROS runs in its own thread; GTK keeps the main thread.
@@ -390,10 +445,9 @@ def main(args=None, mode='window'):
     ros_thread = threading.Thread(target=executor.spin, daemon=True)
     ros_thread.start()
 
-    view = CompanionOverlay if mode == 'overlay' else CompanionWindow
     app = Gtk.Application(application_id='org.ros.companion_sim',
                           flags=Gio.ApplicationFlags.NON_UNIQUE)
-    app.connect('activate', lambda a: view(a, node))
+    app.connect('activate', lambda a: CompanionOverlay(a, node))
     # Ctrl+C in the terminal closes the window cleanly. Return SOURCE_CONTINUE
     # so the handler stays installed: `ros2 launch` may send a second SIGINT
     # while we shut down, and without a handler it would kill us mid-cleanup.
@@ -416,14 +470,14 @@ def main(args=None, mode='window'):
         ros_thread.join(timeout=2.0)
 
 
-def main_overlay(args=None):
+def main(args=None):
     # gtk4-layer-shell must be loaded before libwayland-client, which Python
     # can't guarantee on its own: restart ourselves once with LD_PRELOAD.
     preload = os.environ.get('LD_PRELOAD', '')
     if LAYER_SHELL_LIB not in preload:
         os.environ['LD_PRELOAD'] = ':'.join(filter(None, [LAYER_SHELL_LIB, preload]))
         os.execv(sys.executable, [sys.executable, *sys.argv])
-    main(args, mode='overlay')
+    _run(args)
 
 
 if __name__ == '__main__':

@@ -1,0 +1,9 @@
+# Leap through the air to (x, y), landing with a ground-breaking strike.
+# The reply comes back at takeoff; the flight takes 0.5 to 1 s.
+float64 x          # meters, world frame (same as /companion/pose)
+float64 y
+---
+bool success       # false: refused (out of the world, too close, cooldown...)
+string message     # why, or e.g. "Leap! 4.20 m"
+float64 distance   # meters to the landing point
+float64 flight_time  # seconds until it lands

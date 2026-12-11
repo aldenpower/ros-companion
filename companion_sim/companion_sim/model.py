@@ -1,3 +1,15 @@
+"""Pure-Python state of the companion: no ROS, no GTK.
+
+Keeping the "simulation" separate from ROS and from drawing makes each
+piece easy to read and easy to test on its own.
+
+Conventions (same as turtlesim):
+  * the world is a rectangle of width x height meters (11 x 11 by default)
+  * (0, 0) is the bottom-left corner, x grows right, y grows up
+  * theta is the heading in radians, 0 = facing +x, counter-clockwise positive
+  * (x, y) is the center of the companion
+"""
+
 import math
 import random
 from dataclasses import dataclass, field
@@ -30,6 +42,27 @@ BEAM_FALL = 0.3            # seconds for the beam to reach the ground
 MATERIALIZE_TIME = 0.55    # seconds to build the body from the feet up
 SPAWN_TIME = 1.4           # seconds until the whole effect has faded
 
+# leap: a jump through the air to a point, landing with a ground-breaking strike
+LEAP_MIN, LEAP_MAX = 0.5, 12.0   # meters: closer, just walk; farther, out of reach
+LEAP_CROUCH = 0.1          # seconds crouching before takeoff
+LEAP_COOLDOWN = 1.2        # seconds from one leap to the next
+LEAP_PLUNGE = 0.6          # of the flight: from here the sword drives down
+LANDING_SQUASH = 0.12      # seconds crouched after landing
+CRACK_LIFE = 1.8           # seconds the ground cracks stay
+CRACK_GROW = 0.15          # seconds for the cracks to spread out
+GROUND_TILT = 0.5          # the ground seen at an angle: depth is squashed
+
+
+def leap_flight_time(distance: float) -> float:
+    """Seconds in the air: longer leaps take a little longer."""
+    return min(max(0.45 + 0.05 * distance, 0.5), 1.0)
+
+
+def leap_apex(distance: float) -> float:
+    """Meters above the ground at the top of the arc."""
+    return 0.8 + 0.25 * distance
+
+
 # sword joint: 0 = pointing up (guard), positive = swung forward and down
 SWORD_LOWER, SWORD_UPPER = -1.0, 1.9   # rad, joint limits
 SWORD_MAX_VELOCITY = 60.0  # rad/s
@@ -48,8 +81,8 @@ HOST_TIMEOUT = 1.0         # seconds a host command keeps control of the sword
 
 @dataclass
 class Particle:
-    """One bit of dust or spark, in world meters."""
-    kind: str                # 'dust' or 'spark'
+    """One bit of dust, spark, mote or rock, in world meters."""
+    kind: str                # 'dust', 'spark', 'mote' or 'rock'
     x: float
     y: float
     vx: float
@@ -57,6 +90,7 @@ class Particle:
     born: float
     life: float
     size: float              # in sprite pixels
+    floor: float = -math.inf  # rocks bounce on this height (world y)
 
     def age(self, now: float) -> float:
         return (now - self.born) / self.life       # 0 = new, 1 = gone
@@ -155,6 +189,20 @@ class Companion:
     spawn_start: float = -math.inf   # when the last beam-in started
     spawn_landed: bool = True
     trail: list = field(default_factory=list)       # (x, y, time, facing, sword)
+    # leap: where from/to, when, how long and how high
+    leap_from: tuple = (0.0, 0.0)
+    leap_to: tuple = (0.0, 0.0)
+    leap_start: float = -math.inf
+    leap_time: float = 0.0               # flight only, without the crouch
+    leap_apex: float = 0.0
+    leap_active: bool = False
+    leap_took_off: bool = False
+    leap_landed_at: float = -math.inf
+    leap_cooldown_until: float = -math.inf
+    # landing marks: shockwave rings (x, y, born, size, life) and ground
+    # cracks (x, feet y, born, [polyline of (across, depth) offsets in m])
+    impacts: list = field(default_factory=list)
+    cracks: list = field(default_factory=list)
     particles: list = field(default_factory=list)   # Particle
     sword: SwordJoint = field(default_factory=SwordJoint)
     host_until: float = -math.inf    # a host (device port) drives the sword
@@ -246,6 +294,8 @@ class Companion:
         """
         if self.is_materializing(now):
             return False, 0.0, 'Still materializing!'
+        if self.leap_active:
+            return False, 0.0, "Can't dash in mid-air!"
         if now < self.cooldown_until:
             left = self.cooldown_until - now
             return False, 0.0, f'Dash is on cooldown ({left:.1f} s left)'
@@ -268,6 +318,60 @@ class Companion:
         self.trail.clear()
         self._puff(self.x, self.y, -ux, -uy, now, count=12)
         return True, reach, f'Dash! {reach:.2f} m'
+
+    def leap(self, x: float, y: float, now: float) -> tuple:
+        """Jump to (x, y). Returns (ok, distance, flight time, message).
+
+        A short crouch, a ballistic arc (higher for longer leaps) with the
+        sword raised, a plunging strike just before touchdown, then the
+        ground breaks: cracks, flying rocks, dust and a shockwave.
+        """
+        if self.is_materializing(now):
+            return False, 0.0, 0.0, 'Still materializing!'
+        if self.leap_active or self.dash_active:
+            return False, 0.0, 0.0, 'Already on the move!'
+        if now < self.leap_cooldown_until:
+            left = self.leap_cooldown_until - now
+            return False, 0.0, 0.0, f'Leap is on cooldown ({left:.1f} s left)'
+        if not self.contains(x, y):
+            return False, 0.0, 0.0, f'({x:.2f}, {y:.2f}) is outside the world'
+        distance = math.hypot(x - self.x, y - self.y)
+        if distance < LEAP_MIN:
+            return False, 0.0, 0.0, 'Too close to leap: just walk there'
+        if distance > LEAP_MAX:
+            return False, 0.0, 0.0, f'Too far to leap (at most {LEAP_MAX:.0f} m)'
+
+        self.set_velocity(0.0, 0.0, now)
+        self.leap_from, self.leap_to = (self.x, self.y), (x, y)
+        self.leap_start = now
+        self.leap_time = leap_flight_time(distance)
+        self.leap_apex = leap_apex(distance)
+        self.leap_active, self.leap_took_off = True, False
+        self.leap_cooldown_until = now + LEAP_CROUCH + self.leap_time + LEAP_COOLDOWN
+        self.theta = math.atan2(y - self.y, x - self.x)
+        if abs(x - self.x) > 1e-6:
+            self.facing = 1 if x > self.x else -1
+        if not self.is_host_controlled(now):
+            self.sword_held = False
+        flight = LEAP_CROUCH + self.leap_time
+        return True, distance, flight, f'Leap! {distance:.2f} m'
+
+    def leap_progress(self, now: float) -> float:
+        """0.0 at takeoff, 1.0 at touchdown (0.0 while crouching)."""
+        t = now - self.leap_start - LEAP_CROUCH
+        return min(max(t / self.leap_time, 0.0), 1.0) if self.leap_time else 0.0
+
+    def altitude(self, now: float) -> float:
+        """Meters above the ground (only while leaping)."""
+        if not self.leap_active:
+            return 0.0
+        p = self.leap_progress(now)
+        return self.leap_apex * 4 * p * (1 - p)      # a parabola
+
+    def is_crouching(self, now: float) -> bool:
+        """Gathering for the jump, or absorbing the landing."""
+        before = self.leap_active and now - self.leap_start < LEAP_CROUCH
+        return before or now - self.leap_landed_at < LANDING_SQUASH
 
     def _room_ahead(self, ux: float, uy: float) -> float:
         """How far we can go along (ux, uy) before the body hits a wall."""
@@ -305,6 +409,51 @@ class Companion:
                 now, random.uniform(0.3, 0.5), random.uniform(1.5, 2.5)))
         self._puff(self.x, self.y, 1.0, 0.0, now, count=6)
         self._puff(self.x, self.y, -1.0, 0.0, now, count=6)
+
+    def _ground_break(self, now):
+        """The leap lands: the ground cracks and throws up rocks and dust."""
+        k = self.radius / BODY_RADIUS
+        feet = self.y - self.radius * 0.85
+        cracks = []
+        n = 9
+        for i in range(n):
+            a = 2 * math.pi * (i + random.uniform(-0.3, 0.3)) / n
+            r = 0.2 * k
+            pts = [(math.cos(a) * r, math.sin(a) * r)]
+            for _ in range(random.randint(5, 8)):           # short, jagged steps
+                a += random.uniform(-0.8, 0.8)
+                r = random.uniform(0.12, 0.28) * k
+                x, z = pts[-1]
+                pts.append((x + math.cos(a) * r, z + math.sin(a) * r))
+            cracks.append(pts)
+            if random.random() < 0.6:                       # sometimes it forks
+                x, z = pts[len(pts) // 2]
+                b = a + random.choice((-1, 1)) * random.uniform(0.6, 1.1)
+                fork = [(x, z)]
+                for _ in range(2):
+                    b += random.uniform(-0.5, 0.5)
+                    r = random.uniform(0.12, 0.25) * k
+                    fork.append((fork[-1][0] + math.cos(b) * r, fork[-1][1] + math.sin(b) * r))
+                cracks.append(fork)
+        self.cracks.append((self.x, feet, now, cracks))
+        for i in range(16):                                 # chunks of ground,
+            side = 1 if i % 2 else -1                       # thrown out both ways
+            a = math.pi / 2 - side * random.uniform(0.35, 1.2)
+            speed = random.uniform(3.5, 7.0) * k
+            self.particles.append(Particle(
+                'rock', self.x + random.uniform(-0.35, 0.35) * k, feet,
+                math.cos(a) * speed, math.sin(a) * speed,
+                now, random.uniform(1.0, 1.4), random.uniform(1.0, 2.2),
+                floor=feet + random.uniform(-0.15, 0.15) * k))
+        for _ in range(10):
+            a = math.pi / 2 + random.uniform(-1.4, 1.4)
+            speed = random.uniform(4.0, 7.5) * k
+            self.particles.append(Particle(
+                'spark', self.x, feet, math.cos(a) * speed, math.sin(a) * speed,
+                now, random.uniform(0.25, 0.45), random.uniform(1.2, 2.0)))
+        self._puff(self.x, self.y, 1.0, 0.0, now, count=10)
+        self._puff(self.x, self.y, -1.0, 0.0, now, count=10)
+        self.impacts.append((self.x, self.y, now, 1.8, 0.5))
 
     def beam_in(self, now: float) -> None:
         """Start the spawn effect at the current position (after reset())."""
@@ -357,8 +506,11 @@ class Companion:
         self.x, self.y, self.theta = self.spawn_pose()
         self._clamp()
         self.dash_active = False
+        self.leap_active = False
         self.trail.clear()
         self.particles.clear()
+        self.impacts.clear()
+        self.cracks.clear()
         self.sword.position = SWORD_REST
         self.sword.hold()
         self.attack_until = 0.0
@@ -412,6 +564,8 @@ class Companion:
             pass                                  # frozen until fully formed
         elif self.dash_active:
             self._step_dash(now)
+        elif self.leap_active:
+            self._step_leap(now)
         else:
             # Unicycle model: rotate, then move forward along the heading.
             self.theta += self.angular * dt
@@ -452,6 +606,27 @@ class Companion:
             self.x, self.y = x1, y1
             self.dash_active = False              # landed
             self._impact(now)
+            self.impacts.append((self.x, self.y, now, 1.0, IMPACT_TIME))
+
+    def _step_leap(self, now):
+        if now - self.leap_start < LEAP_CROUCH:
+            return                                # gathering for the jump
+        if not self.leap_took_off:
+            self.leap_took_off = True
+            ux, uy = math.cos(self.theta), math.sin(self.theta)
+            self._puff(self.x, self.y, -ux, 0.0, now, count=10)
+        p = self.leap_progress(now)
+        (x0, y0), (x1, y1) = self.leap_from, self.leap_to
+        self.x, self.y = x0 + (x1 - x0) * p, y0 + (y1 - y0) * p
+        # afterimages along the arc, where the body really is (in the air)
+        if not self.trail or now - self.trail[-1][2] >= 3 * GHOST_EVERY:
+            self.trail.append((self.x, self.y + self.altitude(now), now,
+                               self.facing, self.sword.position))
+        if p >= 1.0:
+            self.x, self.y = x1, y1
+            self.leap_active = False
+            self.leap_landed_at = now
+            self._ground_break(now)
 
     def _drive_sword(self, now):
         """Give the sword joint its target for this moment.
@@ -475,6 +650,15 @@ class Companion:
             left = (phase_end - p) * self.attack_time
             speed = abs(target - sword.position) / left if left > 1e-3 else math.inf
             sword.set_target(target, max(speed, SWORD_RELAX_SPEED))
+        elif self.leap_active:
+            # Raised on the way up, then a plunging strike that lands with us.
+            p = self.leap_progress(now)
+            if p < LEAP_PLUNGE:
+                sword.set_target(SWORD_WINDUP, 8.0)
+            else:
+                left = (1.0 - p) * self.leap_time
+                speed = abs(SWORD_STRIKE - sword.position) / left if left > 1e-3 else math.inf
+                sword.set_target(SWORD_STRIKE, max(speed, SWORD_RELAX_SPEED))
         elif self.dash_active:
             sword.set_target(SWORD_CHARGE)
         else:
@@ -482,6 +666,8 @@ class Companion:
 
     def _step_effects(self, dt, now):
         self.trail = [t for t in self.trail if now - t[2] < GHOST_LIFE]
+        self.impacts = [i for i in self.impacts if now - i[2] < i[4]]
+        self.cracks = [c for c in self.cracks if now - c[2] < CRACK_LIFE]
         alive = []
         for pt in self.particles:
             age = pt.age(now)
@@ -495,11 +681,16 @@ class Companion:
                 pt.y += pt.vy * dt
                 alive.append(pt)
                 continue
-            drag = 0.88 if pt.kind == 'spark' else 0.93
+            drag = {'spark': 0.88, 'rock': 0.99}.get(pt.kind, 0.93)
+            gravity = {'spark': 9.0, 'rock': 16.0}.get(pt.kind, 0.0)
             pt.vx *= drag
-            pt.vy = pt.vy * drag - (9.0 if pt.kind == 'spark' else 0.0) * dt
+            pt.vy = pt.vy * drag - gravity * dt
             pt.x += pt.vx * dt
             pt.y += pt.vy * dt
+            if pt.y < pt.floor:                   # a rock hits the ground: bounce
+                pt.y = pt.floor
+                pt.vy = -pt.vy * 0.35 if pt.vy < -1.0 else 0.0
+                pt.vx *= 0.6
             alive.append(pt)
         self.particles = alive
 
@@ -551,6 +742,11 @@ class Companion:
             pts.append(self.dash_from)
         if self.is_spawning(now):                 # the beam: up to the top
             pts.append((self.x, self.height))
+        if self.leap_active:
+            pts.append((self.x, self.y + self.altitude(now)))
+        for x, feet, _, lines in self.cracks:
+            pts += [(x + a, feet - d * GROUND_TILT) for line in lines for a, d in line]
+        pts += [(x, y) for x, y, *_ in self.impacts]
         return pts
 
     def is_moving(self) -> bool:
