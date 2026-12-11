@@ -1,0 +1,7 @@
+# Dash forward along the current heading in a burst of speed.
+
+float64 distance     # meters; 0 = default (4 m)
+---
+bool success         # false while on cooldown or when a wall is in the way
+string message
+float64 distance     # how far it actually dashed (walls cut it short)

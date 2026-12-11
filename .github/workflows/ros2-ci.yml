@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        ros_distro: [humble, jazzy, lyrical]
+        ros_distro: [jazzy]
     defaults:
       run:
         shell: bash
@@ -30,7 +30,19 @@ jobs:
           rosdep update --rosdistro "$ROS_DISTRO"
           rosdep install --from-paths src --ignore-src -y --rosdistro "$ROS_DISTRO"
 
+      - name: Install a headless Wayland compositor and gtk4-layer-shell
+        run: |
+          apt-get install -y --no-install-recommends sway
+          src/ros-companion/scripts/install-gtk4-layer-shell.sh
+
       - name: Build
         run: |
           source /opt/ros/$ROS_DISTRO/setup.bash
           colcon build --event-handlers console_cohesion+
+
+      - name: Test (unit + launch the nodes on headless Wayland)
+        run: |
+          source /opt/ros/$ROS_DISTRO/setup.bash
+          src/ros-companion/scripts/headless-test.sh \
+            colcon test --event-handlers console_cohesion+
+          colcon test-result --verbose

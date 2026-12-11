@@ -22,6 +22,7 @@ setup(
     entry_points={
         'console_scripts': [
             'companion_node = companion_sim.companion_node:main',
+            'demo = companion_sim.demo:main'
         ],
     },
 )
